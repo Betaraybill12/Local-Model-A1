@@ -1,8 +1,9 @@
 Video Finder v13
 ===============
-Setup (once):
-  pip install -r requirements.txt
+Setup (once), from the Molecule folder (this app shares its safety rules with the main server):
+  pip install -r requirements.txt -r scraper/requirements.txt
   playwright install chromium        <- lets it read JavaScript-heavy sites
+Then:  cd scraper
 
 Run:
   python app.py                      then open http://127.0.0.1:5000
@@ -29,12 +30,12 @@ Reddit:
   Reddit may rate-limit or block automated tools - if it says so, wait a minute.
   Sound in downloads needs ffmpeg (ffmpeg.org).
 
-Safety (all rules live in safety.py - read it, it is short):
+Safety (all rules live in ../finder/safety.py - read it, it is short):
   - Clean results only: strict safe-search, a blocklist of sites and words, no adult-flagged Reddit posts.
   - Limits: 200-character searches, at most 30 results, 60 requests a minute, 12 pages crawled.
   - Obeys robots.txt: pages a site asks bots not to read are skipped (and the app says why).
   - Honest about blocks: captcha, age-check, login and bot-block pages are REPORTED, never bypassed.
-  - Announces itself as "VideoFinder" instead of pretending to be an ordinary browser.
+  - Announces itself as "VideoFinder" instead of pretending to be an ordinary browser (the headless browser too).
   - Refuses localhost / private network addresses.
 
-Tests:  python test_safety.py     (offline, 7 tests, no internet needed)
+Tests:  python test_safety.py     (offline, no internet needed; the full suite is `python -m pytest` in the Molecule folder)

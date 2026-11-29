@@ -1,7 +1,4 @@
-ddgs
-anthropic
-flask
-yt-dlp[default]
-requests
-beautifulsoup4
-playwright
+# The companion app. Also install ../requirements.txt (the shared finder package needs it).
+flask>=3.0
+playwright>=1.45     # optional: reads JavaScript-heavy pages (then run: py -m playwright install chromium)
+anthropic>=0.40      # optional: re-ranks search results when ANTHROPIC_API_KEY is set

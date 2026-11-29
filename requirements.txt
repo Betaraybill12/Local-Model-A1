@@ -1,4 +1,6 @@
-beautifulsoup4
-requests
-ddgs
-yt-dlp[default]
+# Molecule Discovery: the server itself needs only the standard library.
+# These are for the Video Finder (private library -> Settings -> Video Finder).
+beautifulsoup4>=4.12
+requests>=2.31
+ddgs>=9.0
+yt-dlp[default]>=2025.1.1

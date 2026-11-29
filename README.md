@@ -3,13 +3,15 @@ The feature scope and offline acceptance checks are documented in [MAINTENANCE.m
 
 Run this edition in its own folder. Install dependencies with `py -m pip install -r requirements.txt`, then run `py server.py`. Open http://127.0.0.1:8091. In private Settings, add a public subreddit listing such as https://www.reddit.com/r/videos/top/?t=week. Reddit may rate-limit or decline automated requests.
 
+The server itself needs only Python's standard library; `requirements.txt` installs what the Video Finder uses. Developers: see [Development](#development).
+
 # Molecule
 
 Molecule runs on your PC and brings together browser-playable media files, saved links to streaming services, and optional online title lookup. The same library is available from another device that can reach the server.
 
 ### Scraper companion
 
-For one-off downloads, web searches, Reddit listings, and JavaScript-rendered pages, open a terminal in the scraper folder. Run `py -m pip install -r requirements.txt`, then `py -m playwright install chromium` and `py app.py`. Open http://127.0.0.1:5000 on that PC. The companion uses its own interface. In Discovery, use private Settings for persistent sources and the catalog. Both accept a Reddit listing such as `r/videos/top/?t=week`. Run `py test_safety.py` in the scraper folder for its offline checks. Some downloads need ffmpeg for audio and Node.js for YouTube.
+For one-off downloads, web searches, Reddit listings, and JavaScript-rendered pages, run `py -m pip install -r requirements.txt -r scraper/requirements.txt` from the Molecule folder, then open a terminal in the scraper folder and run `py -m playwright install chromium` and `py app.py`. The companion shares its safety rules and search code with the main server (the `finder` package), so keep the scraper folder inside the Molecule folder. Open http://127.0.0.1:5000 on that PC. The companion uses its own interface. In Discovery, use private Settings for persistent sources and the catalog. Both accept a Reddit listing such as `r/videos/top/?t=week`. Run `py test_safety.py` in the scraper folder for its offline checks. Some downloads need ffmpeg for audio and Node.js for YouTube.
 
 For iPhone access to Discovery on port 8091, run **Start Phone Access.cmd** beside server.py and follow the certificate instructions.
 
@@ -31,7 +33,7 @@ py server.py --media "D:\Movies and TV" --private-media "D:\Private"
 
 The browser handles playback. H.264/AAC in MP4 is a good starting point across devices. Files with formats the browser cannot decode can still appear in your library. Molecule has no transcoder.
 
-To skip the startup prompts, set `MOLECULE_PASSWORD` and `MOLECULE_PIN` in the environment (the older `WATCHROOM_PASSWORD` and `WATCHROOM_PIN` names still work). Press Ctrl+C to stop the server.
+Saved links and sources live in `library.sqlite3` beside `server.py`; pass `--database PATH` to keep it elsewhere. To skip the startup prompts, set `MOLECULE_PASSWORD` and `MOLECULE_PIN` in the environment (the older `WATCHROOM_PASSWORD` and `WATCHROOM_PIN` names still work). Press Ctrl+C to stop the server.
 
 ## Playing your library
 
@@ -84,7 +86,7 @@ In Settings, save or remove shortcuts to supported providers. Saved shortcuts ap
 
 The host stores shortcuts and title links in `library.sqlite3`, which is not encrypted by Molecule. Configure full-disk encryption and restrict access to the PC and backups if you need to protect the file at rest. Molecule keeps its library password and optional PIN in process memory when entered at startup. The optional TMDB token is read from the server environment. TMDB receives only the title searches you submit there, including private searches, and its image service receives requests for artwork.
 
-Molecule serves its page with a Content-Security-Policy, answers repeated wrong passwords with a one-minute pause (10 failures per address), and completes HTTPS handshakes per connection so one stalled device cannot block the others.
+Molecule serves its page with a Content-Security-Policy, answers repeated wrong passwords with a one-minute pause (10 failures per address), and completes HTTPS handshakes per connection so one stalled device cannot block the others. When it fetches pages for the Video Finder it checks the address it actually connected to, not only the one it looked up, so a hostname that switches to a private address after the check is still refused.
 
 ### HTTPS for other devices
 
@@ -145,7 +147,7 @@ Pages with no video metadata of their own are also checked for players they embe
 
 Pages that publish Open Graph video tags (`og:type` of `video.*`, or `og:video`) are cataloged when they have no JSON-LD metadata. Redirects are followed only within the same site, where `example.com` and `www.example.com` count as the same site. A redirect to any other site is refused and reported as such in the source status.
 
-All automated page requests honor the site's `robots.txt` and are limited to public internet addresses. Hosts that resolve to private, loopback or link-local addresses are refused unless you start the server with `--allow-private-hosts`.
+All automated page requests honor the site's `robots.txt` and are limited to public internet addresses. A `robots.txt` that cannot be read (an HTTP error or a timeout) is never treated as permission: that site is skipped, and Molecule waits a few minutes before asking it again instead of retrying on every page. Molecule always announces itself (`Molecule/1.0`, or `VideoFinder/1.0` in the finder and companion), including in the headless browser, and reports captcha, age-check and sign-in pages instead of getting past them. Hosts that resolve to private, loopback or link-local addresses are refused unless you start the server with `--allow-private-hosts`.
 
 The command handles up to 25 pages per run. It requests only the URLs you provide, uses no provider credentials, and does not follow redirects, run page scripts, or download videos. Requirements for site-specific APIs or official embeds vary by provider.
 
@@ -196,3 +198,22 @@ Install the agent dependencies with `py -m pip install -r requirements.txt`, the
 Web searches send the topic to external search providers. Website scans make signed-out requests to the source. Saved-source scans follow pagination and target up to 200 unique videos. The --scan-limit setting controls the page-check budget (default 25). For recurring scans, use Automatic video sources in the same settings screen.
 
 Private listings keep their scan position in library.sqlite3. For sources with a next page, Molecule queues the next batch after one minute while the private catalog contains fewer than 3,000 verified titles. After that it continues hourly. A completed listing starts again from its homepage on the next pass. Explore shows 60 tiles per page; search, sort and playback queues use the full catalog. The cache stores catalog metadata and remote media addresses. Playback and remote thumbnails still require the source.
+
+## Development
+
+```powershell
+py -m pip install -r requirements-dev.txt
+py -m pytest          # offline: 160+ checks, no internet or real sites needed
+ruff check .
+```
+
+| Path | What it is |
+| --- | --- |
+| `server.py` | The Molecule server. Importing it has no side effects; `main()` parses arguments, opens the database and serves. |
+| `index.html` | The whole front end (served with a hash-based Content-Security-Policy, so inline scripts must be edited together with the page). |
+| `finder/` | The Video Finder, shared by the server and the scraper companion: `safety.py` (limits, blocklists, robots.txt, block-page detection), `site_scraper.py`, `video_agent.py`, `reddit_source.py`. |
+| `scraper/` | The standalone companion (Flask). Its `site_scraper.py` is deliberately separate: it never lists adult providers and can download files. |
+| `tests/` | End-to-end server tests (a real server on a loopback port with a throwaway database), crawler and finder tests. |
+| `vendor/protego/` | Third-party robots.txt parser, kept as published. |
+
+The tests start a real server, so they take about ten seconds. See [MAINTENANCE.md](MAINTENANCE.md) before changing crawling, age-check, permission or rate-limit behavior.

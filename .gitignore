@@ -1,0 +1,22 @@
+# Your library. These hold personal data and must never be committed.
+library.sqlite3
+library.sqlite3-journal
+*.sqlite3
+media/
+personal-media/
+Molecule-iPhone.cer
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+
+# Editors and OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
