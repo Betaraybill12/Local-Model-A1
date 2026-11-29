@@ -1,7 +1,4 @@
-ddgs
-anthropic
+-r ../requirements.txt
 flask
-yt-dlp[default]
-requests
-beautifulsoup4
 playwright
+anthropic

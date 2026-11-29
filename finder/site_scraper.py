@@ -1,5 +1,10 @@
-"""Find every video on a given web page."""
-from video_pages import FILTER_LABEL, is_listing
+"""Find every video on a given web page.
+
+Honest by design: the requests announce themselves as VideoFinder, obey robots.txt, refuse
+private network addresses, and report captcha / age-check / login / bot-block pages instead of
+trying to get past them.
+"""
+from __future__ import annotations
 
 import ipaddress
 import json
@@ -11,9 +16,28 @@ from urllib.parse import parse_qs, urljoin, urlparse
 import requests
 from bs4 import BeautifulSoup
 
-UA = "Mozilla/5.0 (compatible; VideoFinder/1.0)"
+from molecule.listing import FILTER_LABEL, is_listing  # noqa: F401  (re-exported for callers)
+
+from molecule.crawl import ScanBudget
+
+from . import safety
+
+UA = f"Mozilla/5.0 (compatible; {safety.BOT_NAME}/2.0)"  # honest: says who we are
 MAX_BYTES = 3_000_000
+MAX_REDIRECTS = 5
 VIDEO_FILE = re.compile(r"\.(mp4|webm|ogv|ogg|m4v|mov)(\?|#|$)", re.I)
+
+
+class PageBlocked(Exception):
+    """The page is a captcha / age check / login wall / bot block. We report it, never bypass it."""
+
+    def __init__(self, code: str, message: str):
+        super().__init__(message)
+        self.code, self.message = code, message
+
+
+class RobotsBlocked(ValueError):
+    """robots.txt asks automated tools not to read this page."""
 
 
 def is_public_url(url: str) -> bool:
@@ -25,24 +49,33 @@ def is_public_url(url: str) -> bool:
         infos = socket.getaddrinfo(u.hostname, None)
     except OSError:
         return False
-    return all(ipaddress.ip_address(i[4][0]).is_global for i in infos)
+    return all(ipaddress.ip_address(i[4][0].split("%")[0]).is_global for i in infos)
 
 
-def fetch_html(url: str) -> tuple[str, str]:
-    """Download a page safely. Returns (html, final_url)."""
-    for _ in range(5):  # follow redirects manually so each hop is checked
-        if not is_public_url(url):
+def fetch_html(url: str, check_robots: bool = True) -> tuple[str, str]:
+    """Download a page politely. Returns (html, final_url). Redirects are followed manually so
+    each hop is checked for public address, blocklist and robots.txt."""
+    for _ in range(MAX_REDIRECTS):
+        if not is_public_url(url) or safety.is_blocked_host(url):
             raise ValueError("That URL isn't allowed (must be a public http/https site).")
-        r = requests.get(url, headers={"User-Agent": UA}, timeout=10,
-                         allow_redirects=False, stream=True)
-        if r.is_redirect:
-            url = urljoin(url, r.headers.get("Location", ""))
-            continue
-        r.raise_for_status()
-        if "html" not in r.headers.get("Content-Type", "html"):
-            raise ValueError("That URL isn't a web page.")
-        body = r.raw.read(MAX_BYTES, decode_content=True)
-        return body.decode(r.encoding or "utf-8", errors="replace"), url
+        if check_robots and not safety.robots_allows(url):
+            raise RobotsBlocked(safety.ROBOTS_MESSAGE)
+        r = requests.get(url, headers={"User-Agent": UA}, timeout=10, allow_redirects=False, stream=True)
+        try:
+            if r.is_redirect:
+                url = urljoin(url, r.headers.get("Location", ""))
+                continue
+            body = r.raw.read(MAX_BYTES, decode_content=True).decode(r.encoding or "utf-8", errors="replace")
+            if r.status_code in (401, 403, 429, 451, 503):
+                block = safety.detect_block(body, r.status_code)
+                if block:
+                    raise PageBlocked(*block)
+            r.raise_for_status()
+            if "html" not in r.headers.get("Content-Type", "html"):
+                raise ValueError("That URL isn't a web page.")
+            return body, url
+        finally:
+            r.close()
     raise ValueError("Too many redirects.")
 
 
@@ -73,91 +106,9 @@ def _fallback_title(url: str) -> str:
     return name
 
 
-LISTING_HOSTS = {"xvideos.com", "pornhub.com", "xhamster.com"}
-
-
-def watch_reference(url: str):
-    parsed = urlparse(url)
-    host = parsed.netloc.lower().removeprefix("www.")
-    if parsed.scheme not in ("http", "https") or host not in LISTING_HOSTS:
-        return None
-    clean = parsed._replace(scheme="https", query="", fragment="").geturl()
-    if host == "pornhub.com":
-        key = parse_qs(parsed.query).get("viewkey", [""])[0]
-        if parsed.path == "/view_video.php" and re.fullmatch(r"[a-zA-Z0-9]+", key):
-            return key, f"{clean}?viewkey={key}", f"https://www.pornhub.com/embed/{key}"
-    elif host == "xhamster.com":
-        match = re.fullmatch(r"/videos/(?:[^/]+-)?(xh[A-Za-z0-9]+|[0-9]+)/?", parsed.path)
-        if match:
-            key = match[1]
-            return key, clean, f"https://xhamster.com/embed/{key}"
-    else:
-        match = re.fullmatch(r"/(?:video\.([A-Za-z0-9_-]+)|video(\d+)|embedframe/([A-Za-z0-9_-]+))(?:/.*)?", parsed.path)
-        if match:
-            key = next(value for value in match.groups() if value)
-            return key, clean, f"https://www.xvideos.com/embedframe/{key}"
-    return None
-
-
-def extract_listing(soup, base_url: str) -> list[dict]:
-    host = urlparse(base_url).netloc.lower().removeprefix("www.")
-    items = {}
-
-    def record(url, title="", thumb=""):
-        ref = watch_reference(url)
-        if not ref or urlparse(url).netloc.lower().removeprefix("www.") != host:
-            return
-        entry = items.setdefault(ref[0], {
-            "url": ref[1],
-            "title": "", "thumb": None, "source": host,
-            "duration": "", "description": "", "published": "",
-        })
-        if title and not FILTER_LABEL.fullmatch(title.strip()) and not entry["title"]:
-            entry["title"] = " ".join(title.split())
-        if thumb and not entry["thumb"]:
-            image = urljoin(base_url, thumb)
-            if urlparse(image).scheme == "https":
-                entry["thumb"] = image
-
-    if watch_reference(base_url):
-        title = soup.select_one('meta[property="og:title"]')
-        image = soup.select_one('meta[property="og:image"]')
-        record(base_url, (title or {}).get("content") or (soup.title.get_text(strip=True) if soup.title else ""),
-               (image or {}).get("content"))
-    else:
-        for link in soup.select("a[href]"):
-            img = link.img or {}
-            record(urljoin(base_url, link["href"]), link.get("title") or img.get("alt") or link.get_text(" ", strip=True),
-                   img.get("data-mediumthumb") or img.get("data-src") or img.get("src"))
-        if host == "xhamster.com":
-            script = soup.select_one("script#initials-script")
-            if script:
-                payload = script.get_text().strip().removeprefix("window.initials=").strip()
-                try:
-                    state, _ = json.JSONDecoder().raw_decode(payload)
-                except (ValueError, RecursionError):
-                    state = {}
-                for key in ("layoutPage", "videoListProps", "videoThumbProps"):
-                    state = state.get(key) if isinstance(state, dict) else None
-                for card in state if isinstance(state, list) else []:
-                    if isinstance(card, dict) and isinstance(card.get("pageURL"), str):
-                        title = card.get("title")
-                        thumb = card.get("thumbURL") or card.get("imageURL")
-                        record(urljoin(base_url, card["pageURL"]), title if isinstance(title, str) else "",
-                               thumb if isinstance(thumb, str) else "")
-    for video_id, entry in items.items():
-        if not entry["title"]:
-            entry["title"] = f"Video {video_id}"
-    return list(items.values())
-
-
 def extract_videos(html: str, base_url: str) -> list[dict]:
     soup = BeautifulSoup(html, "html.parser")
     host = urlparse(base_url).netloc.removeprefix("www.")
-    if host in LISTING_HOSTS:
-        listing = extract_listing(soup, base_url)
-        if listing:
-            return listing
     found: dict[str, dict] = {}
 
     def add(raw: str | None, title: str = "", source: str | None = None, force: bool = False):
@@ -233,10 +184,15 @@ def has_video_metadata(html: str) -> bool:
     return False
 
 
-def infer_video_cards(soup, base_url: str, fetch=fetch_html) -> list[dict]:
-    """Prioritize repeated card layouts and verify each candidate destination."""
+def infer_video_cards(soup, base_url: str, fetch=fetch_html, skip: int = 0, state: dict | None = None) -> list[dict]:
+    """Prioritize repeated card layouts and verify each candidate destination.
+
+    ``skip`` resumes a previous pass after that many candidates. ``state`` (if given) receives
+    ``examined`` (candidates handled so far, including skipped ones) and ``complete`` (False when the
+    per-pass cap or the caller's page budget stopped the work early).
+    """
     origin = urlparse(base_url)
-    groups = {}
+    groups: dict = {}
     for anchor in soup.select("a[href]"):
         image = anchor.find("img")
         if image is None or anchor.find_parent(["header", "nav", "footer"]):
@@ -256,20 +212,25 @@ def infer_video_cards(soup, base_url: str, fetch=fetch_html) -> list[dict]:
             "thumb": thumb if urlparse(thumb).scheme in ("http", "https") else None,
             "source": dest.netloc, "description": "", "published": "", "duration": "",
         }
-
-    found = {}
-    checked = 0
+    candidates, seen = [], set()
     for group in sorted(groups.values(), key=len, reverse=True):
         for url, card in group.items():
-            if is_listing(card["title"], url) or url in found:
-                continue
-            if checked >= 24:
-                return list(found.values())
+            if url not in seen and not is_listing(card["title"], url):
+                seen.add(url)
+                candidates.append((url, card))
+
+    state = state if state is not None else {}
+    state.update(examined=min(skip, len(candidates)), complete=True)
+    found: dict = {}
+    checked = 0
+    for url, card in candidates[skip:]:
+        if checked >= MAX_CARD_CHECKS:
+            state["complete"] = False
+            break
+        try:
             checked += 1
-            try:
-                html, final = fetch(url)
-                if urlparse(final).netloc != origin.netloc or is_listing(card["title"], final):
-                    continue
+            html, final = fetch(url)
+            if urlparse(final).netloc == origin.netloc and not is_listing(card["title"], final):
                 detail = BeautifulSoup(html, "html.parser")
                 # A listing can embed previews or contain several VideoObjects.
                 # Require page-level video evidence or a single structured video.
@@ -281,24 +242,37 @@ def infer_video_cards(soup, base_url: str, fetch=fetch_html) -> list[dict]:
                         and has_video_metadata(html)):
                     card["verified_page"] = True
                     found[url] = card
-            except (ValueError, OSError):
-                continue
+        except ScanBudget:
+            state["complete"] = False
+            break
+        except (ValueError, OSError):
+            pass
+        state["examined"] += 1
     return list(found.values())
 
 
-def scrape_site(url: str, fetch=fetch_html) -> dict:
+MAX_CARD_CHECKS = 24
+
+
+def scrape_site(url: str, fetch=fetch_html, skip: int = 0) -> dict:
+    """Read one page. ``results`` are its videos; when they were inferred from cards, ``inferred`` is
+    True and ``examined`` / ``complete`` say how far a (possibly budget-limited) pass got."""
     html, final = fetch(url)
     soup = BeautifulSoup(html, "html.parser")
     title = (soup.title.string or "").strip() if soup.title else ""
     next_url = None
     for tag in soup.select('[rel~="next"][href], a.next-page[href], .pagination a.next[href], a[aria-label="Next page" i][href]'):
-        target = urljoin(final, tag['href']).partition('#')[0]
+        target = urljoin(final, tag["href"]).partition("#")[0]
         if urlparse(target)[:2] == urlparse(final)[:2] and target != final:
             next_url = target
             break
-    return {"page_title": title or urlparse(final).netloc, "next": next_url, "final": final,
-            "results": extract_videos(html, final) or infer_video_cards(soup, final, fetch)}
-
+    results = extract_videos(html, final)
+    state: dict = {"examined": 0, "complete": True}
+    inferred = not results
+    if inferred:
+        results = infer_video_cards(soup, final, fetch, skip, state)
+    return {"page_title": title or urlparse(final).netloc, "next": next_url, "final": final, "results": results,
+            "inferred": inferred, **state}
 
 
 def scrape_with_ytdlp(url: str, limit: int = 30) -> list[dict]:
@@ -347,7 +321,7 @@ def scrape_rendered(url: str, allow_private: bool = False, timeout: int = 20) ->
     from playwright.sync_api import sync_playwright
 
     streams: dict[str, str] = {}
-    host_ok: dict[str, bool] = {}
+    host_ok: dict = {}
 
     def allowed(u: str) -> bool:
         p = urlparse(u)
@@ -375,8 +349,7 @@ def scrape_rendered(url: str, allow_private: bool = False, timeout: int = 20) ->
                                      executable_path=os.environ.get("CHROMIUM_PATH") or None)
         try:
             ctx = browser.new_context(
-                user_agent=("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
-                            "(KHTML, like Gecko) Chrome/124.0 Safari/537.36"),
+                user_agent=UA,
                 viewport={"width": 1280, "height": 900})
             page = ctx.new_page()
             page.route("**/*", handle)
@@ -438,7 +411,8 @@ def crawl_video_pages(html: str, base_url: str, limit: int = 12) -> list[dict]:
     """Open the individual video pages a listing links to and collect the video from each."""
     from concurrent.futures import ThreadPoolExecutor
 
-    pages = find_video_pages(html, base_url, limit)
+    limit = min(limit, safety.MAX_PAGES_CRAWLED)
+    pages = [u for u in find_video_pages(html, base_url, limit) if not safety.is_blocked_host(u)]
 
     def one(u: str):
         try:
@@ -462,3 +436,37 @@ def crawl_video_pages(html: str, base_url: str, limit: int = 12) -> list[dict]:
             seen.add(r["url"])
             out.append(r)
     return out
+
+
+MAX_DOWNLOAD = 2_000_000_000  # 2 GB safety cap
+
+
+def is_direct_media(url: str) -> bool:
+    return bool(VIDEO_FILE.search(urlparse(url).path))
+
+
+def download_direct(url: str, dest_dir: str, referer: str | None = None,
+                    allow_private: bool = False) -> str:
+    """Download a plain video file (mp4/webm/...) over HTTP. Many small sites need a Referer."""
+    headers = {"User-Agent": UA}
+    if referer:
+        headers["Referer"] = referer
+    for _ in range(5):  # follow redirects manually so each hop is checked
+        if not allow_private and not is_public_url(url):
+            raise ValueError("That URL isn't allowed.")
+        r = requests.get(url, headers=headers, timeout=20, allow_redirects=False, stream=True)
+        if r.is_redirect:
+            url = urljoin(url, r.headers.get("Location", ""))
+            continue
+        r.raise_for_status()
+        name = os.path.basename(urlparse(url).path) or "video.mp4"
+        path = os.path.join(dest_dir, re.sub(r"[^\w.\- ]", "_", name)[:100])
+        total = 0
+        with open(path, "wb") as f:
+            for chunk in r.iter_content(1 << 20):
+                total += len(chunk)
+                if total > MAX_DOWNLOAD:
+                    raise ValueError("File is larger than the 2 GB limit.")
+                f.write(chunk)
+        return path
+    raise ValueError("Too many redirects.")

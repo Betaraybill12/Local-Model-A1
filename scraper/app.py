@@ -1,19 +1,20 @@
 #!/usr/bin/env python3
 """Web UI for the video agent. Run:  python app.py  then open http://127.0.0.1:5000"""
 import os
-import re
 import shutil
+import sys
 import tempfile
-from urllib.parse import parse_qs, urlparse
+from pathlib import Path
+from urllib.parse import urlparse
 
-from flask import Flask, abort, jsonify, request, send_file, send_from_directory
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))  # so `finder` and `molecule` import from here
 
-import reddit_source
-import safety
-import site_scraper
-import video_agent
+from flask import Flask, abort, jsonify, request, send_file, send_from_directory  # noqa: E402
 
-VERSION = "v13"
+import finder  # noqa: E402
+from finder import reddit_source, safety, site_scraper, video_agent  # noqa: E402
+
+VERSION = "v14"
 app = Flask(__name__, static_folder="static")
 
 
@@ -34,39 +35,7 @@ def version():
     return jsonify(version=VERSION)
 
 
-def embed_url(url: str) -> str | None:
-    """Turn a normal video page URL into an embeddable player URL (or None)."""
-    u = urlparse(url)
-    h = u.netloc.lower().removeprefix("www.")
-    if h in ("youtube.com", "m.youtube.com"):
-        vid = parse_qs(u.query).get("v", [None])[0]
-        if not vid:
-            m = re.match(r"/(?:shorts|embed|live)/([\w-]{11})", u.path)
-            vid = m.group(1) if m else None
-        return f"https://www.youtube-nocookie.com/embed/{vid}" if vid else None
-    if h == "youtu.be":
-        return f"https://www.youtube-nocookie.com/embed/{u.path.strip('/')}"
-    if h == "vimeo.com":
-        m = re.match(r"/(\d+)", u.path)
-        return f"https://player.vimeo.com/video/{m.group(1)}" if m else None
-    if h == "dailymotion.com":
-        m = re.match(r"/video/([\w]+)", u.path)
-        return f"https://www.dailymotion.com/embed/video/{m.group(1)}" if m else None
-    if h == "archive.org":
-        m = re.match(r"/details/([^/]+)", u.path)
-        return f"https://archive.org/embed/{m.group(1)}" if m else None
-    return None
-
-
-def decorate(r: dict) -> dict:
-    """Add the player URL and a thumbnail to a result."""
-    r["embed"] = embed_url(r["url"])
-    m = re.search(r"youtube-nocookie\.com/embed/([\w-]{11})", r["embed"] or "")
-    if m:
-        r["thumb"] = f"https://i.ytimg.com/vi/{m.group(1)}/hqdefault.jpg"
-    else:
-        r.setdefault("thumb", None)
-    return r
+decorate = finder.decorate
 
 
 def is_safe_url(url: str) -> bool:
@@ -87,61 +56,6 @@ def search():
     except ValueError as e:  # blocked or invalid search
         return jsonify(error=str(e)), 400
     return jsonify(results=[decorate(r) for r in results], warnings=warnings)
-
-
-GENERIC_HINT = ("No videos found. Try a page with embedded videos, a channel or a playlist.")
-YOUTUBE_HINT = ("YouTube's homepage is personalised, so it can't be read. Try a channel "
-                "(youtube.com/@name/videos), a playlist, or a search page like "
-                "youtube.com/results?search_query=css+grid")
-
-
-def find_videos(url: str) -> dict:
-    """Try each way of finding videos in turn and stop at the first that works.
-
-    1. plain HTML        2. yt-dlp (channels, playlists, known sites)
-    3. headless browser  4. follow links to individual video pages
-    Steps 1, 3 and 4 only run if the site's robots.txt allows it. Captcha, age-check and
-    login pages are reported (PageBlocked) and never bypassed.
-    """
-    robots_ok = safety.robots_allows(url)
-    data: dict = {"page_title": urlparse(url).netloc, "results": []}
-    html = ""
-    if robots_ok:
-        data = site_scraper.scrape_site(url)              # 1) may raise PageBlocked
-        html = data.pop("html", "")
-    if not data["results"]:
-        try:                                              # 2)
-            data["results"] = site_scraper.scrape_with_ytdlp(url)
-        except Exception:
-            pass
-    if not data["results"] and robots_ok:                 # 3)
-        try:
-            data = site_scraper.scrape_rendered(url)
-            html, final = data.pop("html", ""), data.pop("final", url)
-            data["note"] = "This page uses JavaScript, so it was opened in a headless browser."
-            if not data["results"] and not safety.detect_block(html):   # 4)
-                data["results"] = site_scraper.crawl_video_pages(html, final)
-                if data["results"]:
-                    data["note"] = "Followed links on this page to find the videos."
-        except ImportError:
-            data["hint"] = ("This site needs a headless browser. Run:  pip install playwright  "
-                            "then:  playwright install chromium  and restart the app.")
-            return data
-        except site_scraper.PageBlocked:
-            raise
-        except Exception as e:
-            data["error_detail"] = str(e)[:150]
-    if not data["results"]:                               # explain the empty result honestly
-        block = safety.detect_block(html)
-        if not robots_ok:
-            data["hint"] = safety.ROBOTS_MESSAGE
-        elif block:
-            data["hint"], data["blocked"] = block[1], block[0]
-        elif urlparse(url).netloc.lower().removeprefix("www.").endswith("youtube.com"):
-            data["hint"] = YOUTUBE_HINT
-        else:
-            data["hint"] = GENERIC_HINT
-    return data
 
 
 @app.get("/api/site")
@@ -167,7 +81,7 @@ def site():
             data["hint"] = "No video posts found in that listing. Try a video-heavy subreddit, or a longer time range (?t=all)."
         return jsonify(data)
     try:
-        data = find_videos(url)
+        data = finder.find_site_videos(url)
     except site_scraper.PageBlocked as b:
         return jsonify(page_title=urlparse(url).netloc, results=[], hint=b.message, blocked=b.code)
     except ValueError as e:

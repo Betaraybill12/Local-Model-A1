@@ -536,23 +536,7 @@ function twitchRef(value) {
   } catch { return null; }
 }
 // Each of these sites publishes an official embed player; Molecule only uses those.
-function xhamsterPlayer(value) {
-  const match = /^https:\/\/(?:www\.)?xhamster\.com\/(?:embed\/|videos\/(?:[^/?#]+-)?)(xh[a-z0-9]+|[0-9]+)\/?(?:[?#].*)?$/i.exec(value);
-  return match ? 'https://xhamster.com/embed/' + match[1] : null;
-}
-function phPlayer(value) {
-  try {
-    const u = new URL(value);
-    if (u.protocol !== 'https:' || !['pornhub.com','www.pornhub.com'].includes(u.host) || u.username || u.password) return null;
-    const id = u.pathname === '/view_video.php' ? u.searchParams.get('viewkey') : /^\/embed\/([a-z0-9]+)\/?$/i.exec(u.pathname)?.[1];
-    return id && /^[a-z0-9]+$/i.test(id) ? 'https://www.pornhub.com/embed/' + id : null;
-  } catch { return null; }
-}
 function embedFor(value) {
-  const ph = phPlayer(value);
-  if (ph) return {embed:ph};
-  const hamster = xhamsterPlayer(value);
-  if (hamster) return {embed: hamster};
   const daily = dailymotionId(value);
   if (daily) return {embed: 'https://www.dailymotion.com/embed/video/' + daily};
   const archive = archiveId(value);
@@ -1065,17 +1049,7 @@ function openPlayer(url, title, source, embedded = false, item = null, subtitles
   if (embedded) {
     const frame = document.createElement('iframe');
     frame.title = title;
-    const hamster = xhamsterPlayer(url);
-    if (hamster === url) {
-      get('play-note').textContent = 'If xHamster disables this embed, select Provider mini-player to open the watch page in a small window.';
-      get('play-note').hidden = false;
-    }
-    const ph = phPlayer(url);
-    if (ph === url) {
-      get('play-note').textContent = 'If the player stays blank, use Provider mini-player to open the original watch page.';
-      get('play-note').hidden = false;
-    }
-    const trusted = (hamster === url || ph === url) ? 'allow-scripts allow-presentation allow-same-origin' : EMBED_HOSTS[new URL(url).hostname];
+    const trusted = EMBED_HOSTS[new URL(url).hostname];
     // These players need their own storage and an origin-only referrer to start. The sandbox
     // still gives them a separate origin, so they cannot reach Molecule's page.
     frame.setAttribute('sandbox', trusted || 'allow-scripts allow-presentation');

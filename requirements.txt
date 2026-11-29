@@ -1,3 +1,5 @@
+# Molecule itself needs only the Python standard library.
+# These power the optional Video Finder (Settings > Video Finder and automatic sources):
 beautifulsoup4
 requests
 ddgs

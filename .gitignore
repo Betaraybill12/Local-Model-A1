@@ -1,0 +1,11 @@
+__pycache__/
+*.pyc
+library.sqlite3*
+media/
+personal-media/
+*.pem
+*.cer
+.pytest_cache/
+.ruff_cache/
+*.zip
+.mypy_cache/

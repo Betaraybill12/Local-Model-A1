@@ -1,0 +1,38 @@
+[project]
+name = "molecule-discovery"
+version = "2.0.0"
+description = "A personal, single-owner media library server with a polite video finder."
+requires-python = ">=3.10"
+dependencies = []
+
+[project.optional-dependencies]
+finder = ["beautifulsoup4", "requests", "ddgs", "yt-dlp[default]"]
+companion = ["flask", "playwright"]
+ranking = ["anthropic"]
+dev = ["pytest", "pytest-cov", "ruff", "cryptography", "beautifulsoup4", "requests", "flask", "playwright"]
+
+[project.scripts]
+molecule = "molecule.cli:main"
+
+[tool.setuptools]
+packages = ["molecule", "molecule._vendor", "molecule._vendor.protego", "finder"]
+
+[tool.setuptools.package-data]
+molecule = ["index.html"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+markers = ["e2e: drives a real browser (needs playwright + chromium)"]
+addopts = "-q"
+
+[tool.ruff]
+line-length = 120
+target-version = "py310"
+extend-exclude = ["molecule/_vendor"]
+
+[tool.ruff.lint]
+select = ["E", "F", "B", "UP", "S", "SIM"]
+ignore = ["S101", "S310", "S311", "S603", "S607", "E501", "B904", "SIM105", "SIM108", "UP037", "S110", "S112"]
+
+[tool.ruff.lint.per-file-ignores]
+"tests/*" = ["S", "B011"]
