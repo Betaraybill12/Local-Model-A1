@@ -1,4 +1,3 @@
-from video_pages import is_listing
 import argparse
 import base64
 import contextlib
@@ -6,10 +5,10 @@ import getpass
 import gzip
 import hashlib
 import hmac
-import json
+import http.client
 import io
 import ipaddress
-from collections import deque
+import json
 import mimetypes
 import os
 import re
@@ -19,18 +18,21 @@ import socket
 import sqlite3
 import ssl
 import sys
-import time
 import threading
+import time
 import xml.etree.ElementTree as ET
+from collections import deque
 from html.parser import HTMLParser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from urllib.error import HTTPError, URLError
+from urllib.error import HTTPError
 from urllib.parse import parse_qs, urlencode, urljoin, urlsplit
-from urllib.request import HTTPRedirectHandler, Request, build_opener
+from urllib.request import HTTPRedirectHandler, HTTPSHandler, Request, build_opener
+
+from video_pages import is_listing
 
 APP = Path(__file__).resolve().parent
-BUILD = 'Discovery r7'
+BUILD = 'Discovery r8'
 PROVIDERS = {
     'netflix': ('Netflix', 'https://www.netflix.com/'),
     'prime-video': ('Prime Video', 'https://www.primevideo.com/'),
@@ -148,61 +150,81 @@ def vimeo_video(value):
             key = following if re.fullmatch(r'[0-9a-f]{8,12}', following) else (parse_qs(parts.query).get('h') or [''])[0]
             return segment, key if re.fullmatch(r'[0-9a-f]{8,12}', key) else None
     return None
+
+
 FORMATS = {'.mp4', '.m4v', '.webm', '.mov', '.mkv', '.avi'}
 
-parser = argparse.ArgumentParser(description='Run your personal Molecule server')
-parser.add_argument('--media', type=Path, default=APP / 'media')
-parser.add_argument('--private-media', type=Path, default=APP / 'personal-media')
-parser.add_argument('--host', default='127.0.0.1')
-parser.add_argument('--port', type=int, default=8091)
-parser.add_argument('--tls-cert', type=Path, help='Trusted HTTPS certificate with a matching hostname')
-parser.add_argument('--tls-key', type=Path, help='Private key for the HTTPS certificate')
-parser.add_argument('--import-feed', action='append', metavar='FILE_OR_HTTPS_URL',
-                    help='Import an authorized private JSON feed and exit. Repeat for multiple feeds.')
-parser.add_argument('--catalog-page', action='append', metavar='HTTPS_URL',
-                    help='Catalog a permitted private watch page. Repeat for up to 25 pages.')
-parser.add_argument('--include-page-media', action='store_true',
-                    help='Include direct video URLs when the source permits external playback.')
-parser.add_argument('--discover-sitemap', action='append', metavar='HTTPS_URL',
-                    help='Discover watch pages in a permitted sitemap. Repeat for multiple sources.')
-parser.add_argument('--watch-path', metavar='/WATCH/',
-                    help='Limit sitemap discovery to this path prefix.')
-parser.add_argument('--discovery-limit', type=int, default=200,
-                    help='Maximum discovered watch pages to inspect per run (1–200).')
-parser.add_argument('--portal-home', metavar='HTTPS_URL', help='Map a source homepage and its navigation sections.')
-parser.add_argument('--scan-workers', type=int, choices=(1, 2, 3), default=3,
-                    help='Concurrent source scans on distinct hosts (default 3).')
-parser.add_argument('--scan-limit', type=int, default=25,
-                    help='Maximum pages an automatic source checks per pass (1-200, default 25).')
-parser.add_argument('--allow-private-hosts', action='store_true',
-                    help='Let importers and automatic sources contact hosts on private or loopback addresses.')
-args = parser.parse_args()
-if (args.discover_sitemap or args.portal_home) and not (args.watch_path and args.watch_path.startswith('/')
-                                     and args.watch_path.endswith('/') and '?' not in args.watch_path):
-    parser.error('Sitemap discovery requires a path prefix such as --watch-path /watch/.')
-if not 1 <= args.discovery_limit <= 200:
-    parser.error('--discovery-limit must be between 1 and 200.')
-if not 1 <= args.scan_limit <= 200:
-    parser.error('--scan-limit must be between 1 and 200.')
-if len(args.catalog_page or []) > 25:
-    parser.error('Supply at most 25 pages per catalog run.')
-if args.include_page_media and not (args.catalog_page or args.discover_sitemap or args.portal_home):
-    parser.error('--include-page-media requires watch pages or sitemap discovery.')
-if bool(args.tls_cert) != bool(args.tls_key):
-    parser.error('Supply both --tls-cert and --tls-key for HTTPS.')
+def build_parser():
+    parser = argparse.ArgumentParser(description='Run your personal Molecule server')
+    parser.add_argument('--media', type=Path, default=APP / 'media')
+    parser.add_argument('--private-media', type=Path, default=APP / 'personal-media')
+    parser.add_argument('--database', type=Path, default=APP / 'library.sqlite3',
+                        help='Where saved links and sources are stored (default: library.sqlite3 beside server.py).')
+    parser.add_argument('--host', default='127.0.0.1')
+    parser.add_argument('--port', type=int, default=8091)
+    parser.add_argument('--tls-cert', type=Path, help='Trusted HTTPS certificate with a matching hostname')
+    parser.add_argument('--tls-key', type=Path, help='Private key for the HTTPS certificate')
+    parser.add_argument('--import-feed', action='append', metavar='FILE_OR_HTTPS_URL',
+                        help='Import an authorized private JSON feed and exit. Repeat for multiple feeds.')
+    parser.add_argument('--catalog-page', action='append', metavar='HTTPS_URL',
+                        help='Catalog a permitted private watch page. Repeat for up to 25 pages.')
+    parser.add_argument('--include-page-media', action='store_true',
+                        help='Include direct video URLs when the source permits external playback.')
+    parser.add_argument('--discover-sitemap', action='append', metavar='HTTPS_URL',
+                        help='Discover watch pages in a permitted sitemap. Repeat for multiple sources.')
+    parser.add_argument('--watch-path', metavar='/WATCH/',
+                        help='Limit sitemap discovery to this path prefix.')
+    parser.add_argument('--discovery-limit', type=int, default=200,
+                        help='Maximum discovered watch pages to inspect per run (1–200).')
+    parser.add_argument('--portal-home', metavar='HTTPS_URL', help='Map a source homepage and its navigation sections.')
+    parser.add_argument('--scan-workers', type=int, choices=(1, 2, 3), default=3,
+                        help='Concurrent source scans on distinct hosts (default 3).')
+    parser.add_argument('--scan-limit', type=int, default=25,
+                        help='Maximum pages an automatic source checks per pass (1-200, default 25).')
+    parser.add_argument('--allow-private-hosts', action='store_true',
+                        help='Let importers and automatic sources contact hosts on private or loopback addresses.')
+    return parser
+
+
+parser = build_parser()
+args = parser.parse_args([])  # defaults only; configure() replaces this with the real command line
 tls = None
-if args.tls_cert:
-    tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
-    tls.minimum_version = ssl.TLSVersion.TLSv1_2
-    try:
-        tls.load_cert_chain(args.tls_cert, args.tls_key)
-    except (OSError, ssl.SSLError) as error:
-        parser.error(f'Unable to load HTTPS certificate and key: {error}')
 roots = [args.media.resolve(), args.private_media.resolve()]
-if any(a == b or a in b.parents for a, b in (roots, roots[::-1])):
-    parser.error('Choose separate media folders that do not contain each other.')
-for root in roots:
-    root.mkdir(parents=True, exist_ok=True)
+
+
+def configure(argv=None):
+    """Parse the command line and set the module's runtime state (HTTPS context, media folders)."""
+    global args, tls, roots, database
+    args = parser.parse_args(argv)
+    database = args.database
+    if (args.discover_sitemap or args.portal_home) and not (args.watch_path and args.watch_path.startswith('/')
+                                         and args.watch_path.endswith('/') and '?' not in args.watch_path):
+        parser.error('Sitemap discovery requires a path prefix such as --watch-path /watch/.')
+    if not 1 <= args.discovery_limit <= 200:
+        parser.error('--discovery-limit must be between 1 and 200.')
+    if not 1 <= args.scan_limit <= 200:
+        parser.error('--scan-limit must be between 1 and 200.')
+    if len(args.catalog_page or []) > 25:
+        parser.error('Supply at most 25 pages per catalog run.')
+    if args.include_page_media and not (args.catalog_page or args.discover_sitemap or args.portal_home):
+        parser.error('--include-page-media requires watch pages or sitemap discovery.')
+    if bool(args.tls_cert) != bool(args.tls_key):
+        parser.error('Supply both --tls-cert and --tls-key for HTTPS.')
+    tls = None
+    if args.tls_cert:
+        tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        tls.minimum_version = ssl.TLSVersion.TLSv1_2
+        try:
+            tls.load_cert_chain(args.tls_cert, args.tls_key)
+        except (OSError, ssl.SSLError) as error:
+            parser.error(f'Unable to load HTTPS certificate and key: {error}')
+    roots = [args.media.resolve(), args.private_media.resolve()]
+    if any(a == b or a in b.parents for a, b in (roots, roots[::-1])):
+        parser.error('Choose separate media folders that do not contain each other.')
+    for root in roots:
+        root.mkdir(parents=True, exist_ok=True)
+
+
 tmdb_token = os.getenv('TMDB_TOKEN')
 ticket_secret = secrets.token_bytes(32)
 database = APP / 'library.sqlite3'
@@ -219,38 +241,39 @@ def connect():
         db.close()
 
 
-with connect() as db:
-    db.execute('CREATE TABLE IF NOT EXISTS provider_shortcuts (provider TEXT PRIMARY KEY)')
-    db.execute('BEGIN IMMEDIATE')
-    legacy = 'adult' in {row[1] for row in db.execute('PRAGMA table_info(links)')}
-    if legacy:
-        tables = {row[0] for row in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
-        for name in ('links', 'auto_sources', 'portal_sections', 'sitemap_visits', 'catalog_setup'):
-            if name in tables:
-                db.execute(f'ALTER TABLE {name} RENAME TO legacy_{name}')
-    db.execute('CREATE TABLE IF NOT EXISTS sitemap_visits (url TEXT PRIMARY KEY, checked REAL NOT NULL)')
-    db.execute('CREATE TABLE IF NOT EXISTS links (id INTEGER PRIMARY KEY, title TEXT, provider TEXT, url TEXT, private_library INTEGER, free INTEGER, preview TEXT)')
-    db.execute('CREATE TABLE IF NOT EXISTS portal_sections (home TEXT, section TEXT, label TEXT, url TEXT, PRIMARY KEY(home,section,url))')
-    db.execute("CREATE TABLE IF NOT EXISTS auto_sources (id INTEGER PRIMARY KEY AUTOINCREMENT, url TEXT UNIQUE NOT NULL, prefix TEXT NOT NULL, next_run REAL NOT NULL DEFAULT 0, status TEXT NOT NULL DEFAULT 'Queued')")
-    if 'listing_cursor' not in {row[1] for row in db.execute('PRAGMA table_info(auto_sources)')}:
-        db.execute('ALTER TABLE auto_sources ADD COLUMN listing_cursor TEXT')
-        db.execute('ALTER TABLE auto_sources ADD COLUMN listing_offset INTEGER NOT NULL DEFAULT 0')
-    columns = {row[1] for row in db.execute('PRAGMA table_info(links)')}
-    for name in ('preview', 'overview', 'duration', 'embed', 'poster'):
-        if name not in columns:
-            db.execute(f'ALTER TABLE links ADD COLUMN {name} TEXT')
-    if 'verified_video' not in columns:
-        db.execute('ALTER TABLE links ADD COLUMN verified_video INTEGER NOT NULL DEFAULT 0')
-    if 'added' not in columns:
-        db.execute('ALTER TABLE links ADD COLUMN added REAL')
-    db.execute('CREATE INDEX IF NOT EXISTS links_lookup ON links (private_library, provider, url)')
-    if legacy:
-        previous = {row[1] for row in db.execute('PRAGMA table_info(legacy_links)')}
-        shared = [row[1] for row in db.execute('PRAGMA table_info(links)') if row[1] in previous]
-        fields = ','.join(shared)
-        db.execute(f'INSERT INTO links ({fields},private_library) '
-                   f'SELECT {fields},0 FROM legacy_links WHERE adult=0')
-
+def init_database():
+    """Create or upgrade the library tables. Existing rows are kept."""
+    with connect() as db:
+        db.execute('CREATE TABLE IF NOT EXISTS provider_shortcuts (provider TEXT PRIMARY KEY)')
+        db.execute('BEGIN IMMEDIATE')
+        legacy = 'adult' in {row[1] for row in db.execute('PRAGMA table_info(links)')}
+        if legacy:
+            tables = {row[0] for row in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+            for name in ('links', 'auto_sources', 'portal_sections', 'sitemap_visits', 'catalog_setup'):
+                if name in tables:
+                    db.execute(f'ALTER TABLE {name} RENAME TO legacy_{name}')
+        db.execute('CREATE TABLE IF NOT EXISTS sitemap_visits (url TEXT PRIMARY KEY, checked REAL NOT NULL)')
+        db.execute('CREATE TABLE IF NOT EXISTS links (id INTEGER PRIMARY KEY, title TEXT, provider TEXT, url TEXT, private_library INTEGER, free INTEGER, preview TEXT)')
+        db.execute('CREATE TABLE IF NOT EXISTS portal_sections (home TEXT, section TEXT, label TEXT, url TEXT, PRIMARY KEY(home,section,url))')
+        db.execute("CREATE TABLE IF NOT EXISTS auto_sources (id INTEGER PRIMARY KEY AUTOINCREMENT, url TEXT UNIQUE NOT NULL, prefix TEXT NOT NULL, next_run REAL NOT NULL DEFAULT 0, status TEXT NOT NULL DEFAULT 'Queued')")
+        if 'listing_cursor' not in {row[1] for row in db.execute('PRAGMA table_info(auto_sources)')}:
+            db.execute('ALTER TABLE auto_sources ADD COLUMN listing_cursor TEXT')
+            db.execute('ALTER TABLE auto_sources ADD COLUMN listing_offset INTEGER NOT NULL DEFAULT 0')
+        columns = {row[1] for row in db.execute('PRAGMA table_info(links)')}
+        for name in ('preview', 'overview', 'duration', 'embed', 'poster'):
+            if name not in columns:
+                db.execute(f'ALTER TABLE links ADD COLUMN {name} TEXT')
+        if 'verified_video' not in columns:
+            db.execute('ALTER TABLE links ADD COLUMN verified_video INTEGER NOT NULL DEFAULT 0')
+        if 'added' not in columns:
+            db.execute('ALTER TABLE links ADD COLUMN added REAL')
+        db.execute('CREATE INDEX IF NOT EXISTS links_lookup ON links (private_library, provider, url)')
+        if legacy:
+            previous = {row[1] for row in db.execute('PRAGMA table_info(legacy_links)')}
+            shared = [row[1] for row in db.execute('PRAGMA table_info(links)') if row[1] in previous]
+            fields = ','.join(shared)
+            db.execute(f'INSERT INTO links ({fields},private_library) '
+                       f'SELECT {fields},0 FROM legacy_links WHERE adult=0')
 
 
 def public_https_url(value):
@@ -263,6 +286,14 @@ def public_https_url(value):
         return False
 
 
+def address_is_public(address):
+    """True for a globally routable IP address (IPv4-mapped IPv6 addresses are judged as IPv4)."""
+    ip = ipaddress.ip_address(str(address).split('%')[0])
+    if ip.version == 6 and ip.ipv4_mapped:
+        ip = ip.ipv4_mapped
+    return ip.is_global
+
+
 def require_public_host(url):
     """Refuse to fetch hosts that resolve to private, loopback or link-local addresses."""
     if args.allow_private_hosts:
@@ -272,12 +303,30 @@ def require_public_host(url):
         found = socket.getaddrinfo(host, None, proto=socket.IPPROTO_TCP)
     except (OSError, UnicodeError):
         raise ValueError('Host could not be resolved.') from None
-    for *_, address in (info[:5] for info in found):
-        ip = ipaddress.ip_address(address[0].split('%')[0])
-        if ip.version == 6 and ip.ipv4_mapped:
-            ip = ip.ipv4_mapped
-        if not ip.is_global:
+    for info in found:
+        if not address_is_public(info[4][0]):
             raise ValueError('Host is not publicly routable.')
+
+
+class GuardedHTTPSConnection(http.client.HTTPSConnection):
+    """Checks the address actually connected to, which closes the gap a DNS-rebinding host could
+    use between require_public_host() resolving a name and the request resolving it again."""
+
+    def connect(self):
+        super().connect()
+        if not args.allow_private_hosts and not address_is_public(self.sock.getpeername()[0]):
+            self.sock.close()
+            raise ValueError('Host is not publicly routable.')
+
+
+class GuardedHTTPSHandler(HTTPSHandler):
+    def https_open(self, req):
+        return self.do_open(GuardedHTTPSConnection, req, context=self._context)
+
+
+def crawl_opener(*handlers):
+    """An opener for requests to sites we crawl, with the connect-time address check built in."""
+    return build_opener(GuardedHTTPSHandler(), *handlers)
 
 
 class NoRedirect(HTTPRedirectHandler):
@@ -304,7 +353,7 @@ def read_feed(source):
     if public_https_url(source):
         require_public_host(source)
         request = Request(source, headers={'Accept': 'application/json'})
-        with build_opener(NoRedirect()).open(request, timeout=10) as response:
+        with crawl_opener(NoRedirect()).open(request, timeout=10) as response:
             raw = response.read(limit + 1)
     else:
         with Path(source).open('rb') as file:
@@ -516,11 +565,16 @@ class PageRedirect(HTTPRedirectHandler):
 
 
 robots_cache = {}
+robots_failures = {}
+ROBOTS_FAILURE_PAUSE = 300
 CRAWLER_AGENT = 'Molecule/1.0'
 
 
 def robots_policy(url):
-    """Read the origin's current crawl rules and sitemap declarations."""
+    """Read the origin's current crawl rules and sitemap declarations.
+
+    A robots.txt that cannot be read is remembered for a few minutes, so a failing site is not
+    asked again for every page of a scan. Such a site is skipped, never crawled without its rules."""
     from vendor.protego import Protego
     parts = urlsplit(url)
     origin = f'{parts.scheme}://{parts.netloc}'
@@ -528,18 +582,25 @@ def robots_policy(url):
     cached = robots_cache.get(origin)
     if cached and now < cached[0]:
         return cached[1]
+    failed = robots_failures.get(origin)
+    if failed and now < failed[0]:
+        raise failed[1]
     require_public_host(url)
     request = Request(origin + '/robots.txt', headers={'User-Agent': CRAWLER_AGENT, 'Accept': 'text/plain'})
     try:
-        with build_opener(PageRedirect()).open(request, timeout=10) as response:
+        with crawl_opener(PageRedirect()).open(request, timeout=10) as response:
             document = response.read(512 * 1024).decode('utf-8-sig', errors='replace')
     except HTTPError as error:
-        if error.code in (404, 410):
-            document = ''
-        else:
+        if error.code not in (404, 410):
+            robots_failures[origin] = (now + ROBOTS_FAILURE_PAUSE, error)
             raise
+        document = ''
+    except (OSError, ValueError) as error:
+        robots_failures[origin] = (now + ROBOTS_FAILURE_PAUSE, error)
+        raise
     policy = Protego.parse(document)
     robots_cache[origin] = (now + 3600, policy)
+    robots_failures.pop(origin, None)
     return policy
 
 
@@ -589,7 +650,7 @@ def read_page(source):
     if not robots_allows(source):
         raise ValueError('Blocked by robots.txt.')
     request = Request(source, headers={'Accept': 'text/html', 'User-Agent': CRAWLER_AGENT})
-    with build_opener(PageRedirect()).open(request, timeout=10) as response:
+    with crawl_opener(PageRedirect()).open(request, timeout=10) as response:
         if response.headers.get_content_type() != 'text/html':
             raise ValueError('Response is not an HTML page.')
         limit = 4 * 1024 * 1024
@@ -788,7 +849,7 @@ def discover_sitemap(source, prefix):
     pending = [source]
     seen = set()
     pages = {}
-    opener = build_opener(NoRedirect())
+    opener = crawl_opener(NoRedirect())
     while pending and len(seen) < 8:
         sitemap = pending.pop()
         if sitemap in seen:
@@ -839,8 +900,24 @@ def next_discovery_pages(pages, limit):
     return ordered[:limit]
 
 
+def merge_entries(entries):
+    """One entry per (provider, URL). When the same video appears twice in a batch, the later title
+    wins but a missing preview, description, duration, embed or thumbnail never erases a known one."""
+    unique = {}
+    for entry in entries:
+        if is_listing(entry[0], entry[2]):
+            continue
+        key = (entry[1], entry[2])
+        earlier = unique.get(key)
+        if earlier:
+            entry = (entry[0], entry[1], entry[2], earlier[3] or entry[3],
+                     *(new if new is not None else old for new, old in zip(entry[4:], earlier[4:], strict=True)))
+        unique[key] = entry
+    return unique
+
+
 def store_catalog(entries, verified=False):
-    unique = {(entry[1], entry[2]): entry for entry in entries if not is_listing(entry[0], entry[2])}
+    unique = merge_entries(entries)
     now = time.time()
     with connect() as db:
         db.execute('BEGIN IMMEDIATE')
@@ -858,7 +935,8 @@ def store_catalog(entries, verified=False):
     return len(unique)
 
 
-if args.import_feed or args.catalog_page or args.discover_sitemap or args.portal_home:
+def run_import():
+    """Run the one-shot importers named on the command line, then exit."""
     entries = []
     skipped = 0
     try:
@@ -898,23 +976,33 @@ if args.import_feed or args.catalog_page or args.discover_sitemap or args.portal
     print(f'Imported or updated {count} titles in the private library.')
     raise SystemExit(1 if skipped else 0)
 
-if tls is None and args.host != 'localhost':
-    try:
-        local_only = ipaddress.ip_address(args.host).is_loopback
-    except ValueError:
-        local_only = False
-    if not local_only:
-        parser.error('Network access requires --tls-cert and --tls-key. Use 127.0.0.1 for local HTTP.')
 
-password = (os.getenv('MOLECULE_PASSWORD') or os.getenv('WATCHROOM_PASSWORD')
-            or getpass.getpass('Library password: '))
-pin = (os.getenv('MOLECULE_PIN') or os.getenv('WATCHROOM_PIN')
-       or getpass.getpass('private PIN (blank disables the section): '))
-if not password or ':' in password:
-    parser.error('Use a nonempty library password without colons.')
-if pin and not re.fullmatch(r'[0-9]{4,12}', pin):
-    parser.error('Use a PIN of 4 to 12 digits.')
+def check_network_binding():
+    """Refuse to listen on the network without HTTPS."""
+    if tls is None and args.host != 'localhost':
+        try:
+            local_only = ipaddress.ip_address(args.host).is_loopback
+        except ValueError:
+            local_only = False
+        if not local_only:
+            parser.error('Network access requires --tls-cert and --tls-key. Use 127.0.0.1 for local HTTP.')
 
+
+password = ''
+pin = ''
+
+
+def prompt_credentials():
+    """Read the library password and optional private PIN from the environment or the terminal."""
+    global password, pin
+    password = (os.getenv('MOLECULE_PASSWORD') or os.getenv('WATCHROOM_PASSWORD')
+                or getpass.getpass('Library password: '))
+    pin = (os.getenv('MOLECULE_PIN') or os.getenv('WATCHROOM_PIN')
+           or getpass.getpass('private PIN (blank disables the section): '))
+    if not password or ':' in password:
+        parser.error('Use a nonempty library password without colons.')
+    if pin and not re.fullmatch(r'[0-9]{4,12}', pin):
+        parser.error('Use a PIN of 4 to 12 digits.')
 
 
 sync_wakeup = threading.Event()
@@ -995,7 +1083,7 @@ def sync_source(home, prefix):
         return html, final
 
     try:
-        from finder import site_scraper, decorate
+        from finder import decorate, site_scraper
         while listing and listing not in visited and page_count < 12 and requested < args.scan_limit:
             visited.add(listing)
             page = site_scraper.scrape_site(listing, fetch=fetch_listing)
@@ -1131,7 +1219,7 @@ def sync_worker():
                     status = sync_source(source[1], source[2])
                 except AgeVerificationRequired:
                     paused = True
-                    status = 'Age verification required. Open the provider to complete its check. Background scans use a separate signed-out session.' 
+                    status = 'Age verification required. Open the provider to complete its check. Background scans use a separate signed-out session.'
                 except (OSError, ValueError) as error:
                     status = f'Site check failed: {section_failure(error)}. Next scheduled check in one hour.'
                 except ModuleNotFoundError as error:
@@ -1576,7 +1664,9 @@ class Handler(BaseHTTPRequestHandler):
                     'author_name': ', '.join(creator) if isinstance(creator, list) else creator}
         if not isinstance(data, dict):
             return self.reply({'error': f'{service} returned an unexpected response.'}, 502)
-        text = lambda key, limit: data[key].strip()[:limit] if isinstance(data.get(key), str) else ''
+        def text(key, limit):
+            return data[key].strip()[:limit] if isinstance(data.get(key), str) else ''
+
         thumbnail = data.get('thumbnail_url')
         host = urlsplit(thumbnail).hostname or '' if public_https_url(thumbnail) else ''
         trusted = host.endswith(POSTER_HOSTS)
@@ -1675,19 +1765,35 @@ class Server(ThreadingHTTPServer):
             super().handle_error(request, client_address)
 
 
-with Server((args.host, args.port), Handler) as server:
-    if tls:
-        server.socket = tls.wrap_socket(server.socket, server_side=True, do_handshake_on_connect=False)
-    print(f'Molecule is listening on {"https" if tls else "http"}://{args.host}:{args.port}. '
-          'Sign in as owner. Press Ctrl+C to stop.', flush=True)
-    print(f'Molecule build {BUILD} | {APP}', flush=True)
-    if pin:
-        with connect() as db:
-            db.execute("UPDATE auto_sources SET next_run=0,status='Queued after update' WHERE status=?",
-                       ('Could not finish checking this site (ModuleNotFoundError). Will retry.',))
-        for number in range(args.scan_workers):
-            threading.Thread(target=sync_worker, name=f'catalog-sync-{number}', daemon=True).start()
-    try:
-        server.serve_forever()
-    except KeyboardInterrupt:
-        print('\nMolecule stopped.')
+def serve():
+    """Start the background scanners and serve until interrupted."""
+    with Server((args.host, args.port), Handler) as server:
+        if tls:
+            server.socket = tls.wrap_socket(server.socket, server_side=True, do_handshake_on_connect=False)
+        print(f'Molecule is listening on {"https" if tls else "http"}://{args.host}:{args.port}. '
+              'Sign in as owner. Press Ctrl+C to stop.', flush=True)
+        print(f'Molecule build {BUILD} | {APP}', flush=True)
+        if pin:
+            with connect() as db:
+                db.execute("UPDATE auto_sources SET next_run=0,status='Queued after update' WHERE status=?",
+                           ('Could not finish checking this site (ModuleNotFoundError). Will retry.',))
+            for number in range(args.scan_workers):
+                threading.Thread(target=sync_worker, name=f'catalog-sync-{number}', daemon=True).start()
+        try:
+            server.serve_forever()
+        except KeyboardInterrupt:
+            print('\nMolecule stopped.')
+
+
+def main(argv=None):
+    configure(argv)
+    init_database()
+    if args.import_feed or args.catalog_page or args.discover_sitemap or args.portal_home:
+        run_import()
+    check_network_binding()
+    prompt_credentials()
+    serve()
+
+
+if __name__ == '__main__':
+    main()
