@@ -1,0 +1,7 @@
+ddgs
+anthropic
+flask
+yt-dlp[default]
+requests
+beautifulsoup4
+playwright

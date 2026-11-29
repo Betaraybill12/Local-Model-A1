@@ -1,0 +1,112 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Video Finder</title>
+<style>
+:root { color-scheme: dark; font: 16px "Inter",system-ui,sans-serif; background: #10141f; color: #f5f7ff }
+body { max-width: 64rem; margin: auto; padding: clamp(1rem,5vw,4rem) }
+h1 { font-size: clamp(2rem,7vw,4rem); letter-spacing: -.06em }
+form,article { border: 1px solid #3c4457; border-radius: 1rem; padding: 1.2rem; background: #192032 }
+form { display: flex; flex-wrap: wrap; align-items: end; gap: .75rem }
+label { display: grid; gap: .5rem }
+.query { flex: 1 1 16rem }
+input,select,button { font: inherit; border: 1px solid #596177; padding: .65rem; border-radius: .6rem; background: #101623; color: inherit; min-width: 0 }
+button { cursor: pointer; background: #31486d }
+section { display: grid; grid-template-columns: repeat(auto-fit,minmax(min(16rem,100%),1fr)); gap: 1rem }
+article { overflow-wrap: anywhere }
+article img { width: 100%; aspect-ratio: 16/9; object-fit: cover; border-radius: .5rem }
+a { color: #b5d6ff }
+nav { display: flex; gap: .85rem; align-items:center; flex-wrap:wrap }
+dialog { width: min(56rem,88vw); background:#10141f; border:1px solid #596177; border-radius:1rem }
+dialog::backdrop { background:#000b }
+iframe,video { width:100%; aspect-ratio:16/9; border:0; margin-top:.75rem }
+</style>
+<main>
+<h1>Video Finder</h1>
+<form id="search">
+<label>Source<select id="mode"><option value="site">From a website</option><option value="search">Search the web</option></select></label>
+<label class="query"><span id="label">Website URL</span><input required id="query" placeholder="https://example.com"></label>
+<button>Find videos</button>
+</form>
+<p id="status" role="status"></p>
+<section id="results" aria-label="Videos"></section>
+</main>
+<dialog id="player" aria-label="Video player"><button id="close">Close player</button></dialog>
+<script>
+const el = id => document.getElementById(id);
+const mode = el('mode'), query = el('query'), results = el('results'), player = el('player');
+mode.onchange = () => {
+  const site = mode.value === 'site';
+  el('label').textContent = site ? 'Website URL' : 'Search topic';
+  query.placeholder = site ? 'https://example.com' : 'Movie or topic';
+  query.value = '';
+  query.focus();
+};
+function webUrl(value) {
+  try { const u = new URL(value); return ['https:', 'http:'].includes(u.protocol) ? u.href : ''; }
+  catch { return ''; }
+}
+function addLink(nav, label, url) {
+  const link = document.createElement('a');
+  link.textContent = label;
+  link.href = url;
+  link.target = '_blank';
+  link.rel = 'noopener noreferrer';
+  nav.append(link);
+}
+function card(item) {
+  const box = document.createElement('article');
+  if (webUrl(item.thumb)) {
+    const image = document.createElement('img');
+    image.src = item.thumb;
+    image.alt = '';
+    image.loading = 'lazy';
+    box.append(image);
+  }
+  const title = document.createElement('h2');
+  title.textContent = item.title;
+  const nav = document.createElement('nav');
+  if (webUrl(item.play) || webUrl(item.embed)) {
+    const button = document.createElement('button');
+    button.textContent = 'Play';
+    button.onclick = () => {
+      const frame = document.createElement(webUrl(item.play) ? 'video' : 'iframe');
+      frame.src = webUrl(item.play) || webUrl(item.embed);
+      if (frame.tagName === "VIDEO") frame.controls = true;
+      frame.title = item.title;
+      frame.allowFullscreen = true;
+      player.append(frame);
+      player.showModal();
+    };
+    nav.append(button);
+  }
+  if (webUrl(item.url)) {
+    addLink(nav, 'Open original', item.url);
+    addLink(nav, 'Download', '/api/download?' + new URLSearchParams({url:item.url}));
+  }
+  box.append(title, nav);
+  return box;
+}
+el('close').onclick = () => player.close();
+player.onclose = () => player.querySelector('iframe,video')?.remove();
+let current = 0;
+el('search').onsubmit = async event => {
+  event.preventDefault();
+  const id = ++current;
+  const params = new URLSearchParams({[mode.value === 'site' ? 'url' : 'q']: query.value.trim()});
+  el('status').textContent = 'Finding videos…';
+  results.replaceChildren();
+  try {
+    const response = await fetch('/api/' + mode.value + '?' + params);
+    const data = await response.json();
+    if (id !== current) return;
+    if (!response.ok) throw new Error(data.error || 'Search failed.');
+    results.replaceChildren(...data.results.map(card));
+    el('status').textContent = [data.results.length + ' videos found.', data.hint, ...(data.warnings || [])].filter(Boolean).join(' ');
+  } catch (error) {
+    if (id === current) el('status').textContent = error.message;
+  }
+};
+</script>
+</html>

@@ -1,0 +1,197 @@
+# Molecule Discovery
+
+Run this edition in its own folder. Install dependencies with `py -m pip install -r requirements.txt`, then run `py server.py`. Open http://127.0.0.1:8091. In private Settings, add a public subreddit listing such as https://www.reddit.com/r/videos/top/?t=week. Reddit may rate-limit or decline automated requests.
+
+# Molecule
+
+Molecule runs on your PC and brings together browser-playable media files, saved links to streaming services, and optional online title lookup. The same library is available from another device that can reach the server.
+
+### Scraper companion
+
+For one-off downloads, web searches, Reddit listings, and JavaScript-rendered pages, open a terminal in the scraper folder. Run `py -m pip install -r requirements.txt`, then `py -m playwright install chromium` and `py app.py`. Open http://127.0.0.1:5000 on that PC. The companion uses its own interface. In Discovery, use private Settings for persistent sources and the catalog. Both accept a Reddit listing such as `r/videos/top/?t=week`. Run `py test_safety.py` in the scraper folder for its offline checks. Some downloads need ffmpeg for audio and Node.js for YouTube.
+
+For iPhone access to Discovery on port 8091, run **Start Phone Access.cmd** beside server.py and follow the certificate instructions.
+
+## Start on Windows
+
+Install Python 3.10 or newer. Unzip Molecule, open PowerShell in the extracted folder, and run:
+
+```powershell
+py server.py
+```
+
+Choose a library password and optionally enter a 4–12 digit PIN to enable the private section. Open http://127.0.0.1:8091 and sign in as `owner` using the library password. Keep the terminal open while using Molecule. macOS and Linux can use `python3 server.py`.
+
+Put files in `media` and private files in `personal-media`. The server creates the folders at startup. Refresh the page to pick up new files. To use existing folders, pass both paths, keeping them separate:
+
+```powershell
+py server.py --media "D:\Movies and TV" --private-media "D:\Private"
+```
+
+The browser handles playback. H.264/AAC in MP4 is a good starting point across devices. Files with formats the browser cannot decode can still appear in your library. Molecule has no transcoder.
+
+To skip the startup prompts, set `MOLECULE_PASSWORD` and `MOLECULE_PIN` in the environment (the older `WATCHROOM_PASSWORD` and `WATCHROOM_PIN` names still work). Press Ctrl+C to stop the server.
+
+## Playing your library
+
+Use **Play all** or **Shuffle** on the Library or Explore page to queue every title in the current view that can play inside Molecule (local files and direct video URLs). The next title starts automatically, and a title that fails to load is skipped. Titles that only exist on a provider's site, including Netflix, Disney+, Prime Video and similar services, open on that provider instead. Their video is copy-protected and cannot play in Molecule's player. Molecule does not sign in to those services or list their catalogs.
+
+Sort by **A–Z** or **Newest first**. Public local files resume where you stopped, and the most recent appear in a **Continue watching** row on the Library page (**Clear progress** in a title's details removes one). Open a title's details to mark it a favorite, then use **Favorites only** to filter. Resume positions and favorites are stored only in that browser, and never for the private library. Press `/` to jump to search.
+
+**Subtitles:** put `.srt` or `.vtt` files next to a video with the same name, for example `Movie.mp4`, `Movie.srt` and `Movie.en.srt`. Molecule converts them to WebVTT and lists them under the player's captions button (files up to 2 MiB, up to 10 per video; symlinks are ignored). The private library's subtitles use the same six-hour playback link as its videos.
+
+**Player controls:** Space or K play and pause, Left and Right (or J and L) skip 10 seconds, F fullscreen, M mute, N next title in a Play all queue. A speed menu (0.5× to 2×, remembered between titles) and picture-in-picture sit above the video.
+
+## YouTube, Vimeo, Dailymotion, Internet Archive, Twitch and Reddit
+
+Paste a YouTube, Vimeo, Dailymotion or Internet Archive link into **Add a streaming link** and Molecule fills in the title, provider and thumbnail, then plays the video in its own player using the service's official embed. Vimeo unlisted links (`vimeo.com/ID/HASH`) work. Twitch channel, video (`twitch.tv/videos/ID`) and clip links play through Twitch's official player; Twitch has no title lookup, so enter the title yourself. A Reddit post link (`reddit.com/r/NAME/comments/ID/...`) plays through Reddit's official post embed, and you enter the title yourself there too.
+
+Twitch only plays in a page whose hostname it is told about, so open Molecule at `http://localhost:8091` or at a hostname, rather than a bare IP address, if a Twitch embed stays blank. Live channels start muted.
+
+Only the pages and embeds you save are used. Molecule does not list channels, subreddits or accounts, and it does not extract the underlying video files. Embedded players are sandboxed and cannot reach the Molecule page. Privacy: title lookups go from the server to YouTube or Vimeo, and your browser contacts the service for thumbnails and playback. The embed receives Molecule's address (scheme and host only) as the referrer, which these players need to start. Videos the owner has disabled for embedding will not play; use **Open provider** for those.
+
+## iPhone and TV
+
+On your home network, follow the HTTPS setup below and open the server’s address in Safari or the TV browser. Use the same login. If Windows asks about the firewall, allow access on private networks only. In Safari you can add the page to your Home Screen from the Share menu. TV playback and controls depend on the TV browser.
+
+Keep the port off the public internet.
+
+## Streaming and title lookup
+
+Use **Add a streaming link** to save a title page from a subscription service or free source. Mark it free to include it in the **Free only** filter. The search box filters saved links and local files as you type. Provider links open the provider's website.
+
+For online title searches, set your TMDB API Read Access Token before startup:
+
+```powershell
+$env:TMDB_TOKEN = "your API Read Access Token"
+py server.py
+```
+
+**Search TMDB** looks up movies and shows by title and opens their TMDB Watch page to check availability. Watch availability depends on region and coverage.
+
+Saved links persist in `library.sqlite3`. This is a single-owner server. The PIN gates private lists and playback-link issuance. Private playback links expire after six hours. Don’t share them with other users.
+
+## Browsing Molecule
+
+Use the glass navigation bar to view everything, files on your PC, or streaming links. Select a circular title to open its preview, then play the file or open the provider. TMDB results can show a poster and synopsis when available. The splash and ambient animation follow your device’s reduced-motion setting.
+
+If upgrading an earlier version, stop the server and extract all files from the update into the existing Molecule folder, including the finder package, then run `py -m pip install -r requirements.txt`. Keep your media folders and `library.sqlite3` there. On upgrade, general saved links and provider shortcuts remain available. Earlier private catalog entries and source lists are archived in the database and excluded from browsing and scanning. The new private library uses the personal-media folder and starts with no configured sources. This version also adds an `added` column and an index to `links` the first time it starts; existing rows are kept.
+
+## Streaming services and privacy
+
+In Settings, save or remove shortcuts to supported providers. Saved shortcuts appear above the streaming title links. Molecule stores only the provider ID for a shortcut and opens the provider’s HTTPS website in a separate tab. Sign in directly with the provider. Shortcuts do not connect accounts, verify subscriptions, or sync history. Use public title URLs when adding individual streaming links. Avoid URLs containing private share codes or sign-in tokens.
+
+The host stores shortcuts and title links in `library.sqlite3`, which is not encrypted by Molecule. Configure full-disk encryption and restrict access to the PC and backups if you need to protect the file at rest. Molecule keeps its library password and optional PIN in process memory when entered at startup. The optional TMDB token is read from the server environment. TMDB receives only the title searches you submit there, including private searches, and its image service receives requests for artwork.
+
+Molecule serves its page with a Content-Security-Policy, answers repeated wrong passwords with a one-minute pause (10 failures per address), and completes HTTPS handshakes per connection so one stalled device cannot block the others.
+
+### HTTPS for other devices
+
+The default listener stays on the host PC. For access over your home network, use these options with a PEM certificate trusted by your devices and a matching private key:
+
+```powershell
+py server.py --host 0.0.0.0 --tls-cert "C:\certs\molecule.pem" --tls-key "C:\certs\molecule-key.pem"
+```
+
+Open `https://YOUR-CERTIFICATE-HOSTNAME:8091` using a hostname or IP address covered by the certificate. Settings shows whether the current browser connection uses HTTPS. Plain HTTP does not protect your password, PIN, or library data on the network.
+
+## Import a private catalog
+
+Use JSON exports or HTTPS feeds that the source permits you to use. The importer checks the URLs you supply when you run it, updates matching titles, and exits. Existing films stay in the catalog when they disappear from a feed. The importer does not download video, crawl linked pages, sign in to a source, or follow feed redirects.
+
+```powershell
+py server.py --import-feed "C:\Catalogs\video-titles.json"
+py server.py --import-feed "https://catalog.example/authorized-feed.json"
+```
+
+Repeat the option to import several feeds together. Each feed can contain up to 1,000 titles and 1 MiB of JSON. Use a direct HTTPS media URL that the provider permits for embedded playback. Omit the optional preview if the provider only supports playback on its own site.
+
+```json
+[
+  {
+    "title": "Example title",
+    "provider": "Example catalog",
+    "url": "https://catalog.example/title/123",
+    "preview": "https://media.example/previews/123.mp4",
+    "free": true
+  }
+]
+```
+
+Enable a private PIN at server startup and open that library to browse or search imported titles. Select a title to open its provider or play its preview. Playback makes a network request directly from your browser to the preview host, which can see your IP address. A provider can block embedded playback or remove a preview.
+
+### Catalog individual watch pages
+
+For sites that permit automated cataloging, supply the HTTPS watch pages you want to import:
+
+```powershell
+py server.py --catalog-page "https://catalog.example/watch/123" --catalog-page "https://catalog.example/watch/456"
+```
+
+Molecule reads the page's published JSON-LD `VideoObject` metadata. It stores the title, available description and duration, and the watch link in the PIN-protected library. Pages with no supported metadata are reported as skipped, and successful imports from the same run are retained.
+
+Add `--include-page-media` only if the source permits direct playback in Molecule. It adds compatible direct HTTPS video URLs published in that metadata when available. This makes the video available through the external player in the title preview. Playback depends on the provider and browser. Re-running without this flag leaves previously imported player URLs in place. Remove the saved title and re-import it to clear an existing player URL.
+
+Pages with no video metadata of their own are also checked for players they embed from YouTube, Vimeo, Dailymotion and the Internet Archive (iframes). Each one is cataloged as its own title, named from the iframe's `title` or the page title, and plays through the service's official embed. Only those four services are recognized, and the embedded video's address is stored, never its file. Molecule does not download videos, read streams a player loads, or send a browser identity or referrer meant to get past a site's protections.
+
+**What the crawler reads from a page** (only on sites you point it at):
+
+- Every schema.org `VideoObject` in the page's JSON-LD, including lists (`ItemList`) and nested graphs, up to 50 per page. A video with its own same-site `url` gets its own link. Videos that share the page's URL cannot be told apart, so only the first is kept.
+- `embedUrl` values that point at YouTube, Vimeo, Dailymotion or Internet Archive play through that service's official embed. Other embeds must come from the page's own site.
+- `<video>` and `<source>` files, `og:video` and `twitter:player` tags, and supported players in `<iframe>` tags. Direct files and embeds are only used with `--include-page-media`, as before.
+- On listing pages, `rel="next"` links are followed on the same site, up to three pages per listing.
+- Sitemaps, including gzip-compressed ones (`sitemap.xml.gz`), are read newest-first using each entry's `lastmod`, so the most recent videos are checked first. Automatic sources also use the sitemaps a site declares in its `robots.txt`.
+
+Pages that publish Open Graph video tags (`og:type` of `video.*`, or `og:video`) are cataloged when they have no JSON-LD metadata. Redirects are followed only within the same site, where `example.com` and `www.example.com` count as the same site. A redirect to any other site is refused and reported as such in the source status.
+
+All automated page requests honor the site's `robots.txt` and are limited to public internet addresses. Hosts that resolve to private, loopback or link-local addresses are refused unless you start the server with `--allow-private-hosts`.
+
+The command handles up to 25 pages per run. It requests only the URLs you provide, uses no provider credentials, and does not follow redirects, run page scripts, or download videos. Requirements for site-specific APIs or official embeds vary by provider.
+
+### Discover watch pages automatically
+
+Give Molecule an XML sitemap from a source that permits automated cataloging and specify the path used by its watch pages.
+
+```powershell
+py server.py --discover-sitemap "https://catalog.example/sitemap.xml" --watch-path "/watch/" --discovery-limit 25 --include-page-media
+```
+
+Replace the example URL and path with your source's values. Only include `--include-page-media` where the source permits direct playback. You can repeat `--discover-sitemap` for sources that share the same path prefix. The importer follows same-host sitemap indexes up to eight XML documents per source, then checks up to the requested number of eligible watch pages. Unchecked pages take priority on later runs. Re-running the command picks up new titles without duplicating matching entries. This command runs to completion and exits. Refresh your library after a run.
+
+Open any title with **Play in Molecule** to use the same video player for local files and compatible direct video URLs. External titles also offer **Open provider** in the player. Discovery does not make a regular watch-page URL playable on its own.
+
+### Explore source portals
+
+Explore blends local videos and imported watch pages from the current library into a single grid of circular video tiles. Use the source and section filters to narrow that grid. Private videos appear after unlocking the private library.
+
+To import a source's homepage and its same-site navigation sections, replace this example hostname and watch-page path with the source’s values:
+
+```powershell
+py server.py --portal-home "https://catalog.example/" --watch-path "/watch/" --include-page-media
+```
+
+The importer reads homepage links and up to twelve navigation links in HTML nav elements. It catalogs matching watch pages with VideoObject metadata. Run it again for other sources to blend their titles into Explore. Sites that generate their navigation in JavaScript may need a dedicated adapter. Where the provider permits embedding, the media option also recognizes a published same-origin HTTPS embedUrl. Choose **Play provider embed** on the video bubble’s detail panel to open that player within Molecule. Browser sandbox rules and provider restrictions may limit playback.
+
+### Add videos automatically from a site
+
+Start Molecule with a private-library PIN. Unlock that library, open Settings, and expand **Automatic video sources**. Enter a permitted source homepage and select **Start automatic discovery**. If you know the site's watch-page prefix, entering it helps prioritize videos.
+
+Molecule remembers the source on the host PC, scans its homepage and supported navigation sections, and checks up to 25 linked pages per pass (change it with `--scan-limit`, 1 to 200). Pages not yet checked go first on the next pass, so large sites fill in over several hourly passes. It reads published VideoObject metadata and saves supported player or direct-media URLs. The worker processes each saved site when due, starting shortly after you add it and repeating an hour after each pass while the server runs. The private Explore grid refreshes about every 30 seconds while visible. Source status shows how many videos were found or refreshed. Removing a source stops future checks; a running pass can finish. Already cataloged titles can be removed individually. Playback streams from the provider.
+
+Imported video bubbles display published thumbnail artwork. Rechecking a source updates its artwork. Feed imports accept an optional HTTPS `thumbnailUrl`. The image host can see a request when the bubble appears. Initials appear when artwork is missing or unavailable. Network listeners require TLS. Ten failed private PIN attempts pause unlocking for one minute.
+
+### Bubble previews
+
+On a desktop with a mouse, hover briefly over a video bubble to preview compatible local files or direct preview URLs. Hover playback is muted and lasts up to five seconds. External media hosts receive a request when hover playback starts. Moving the pointer away stops playback. Click or tap a playable bubble to open the player immediately. Use Title details in the player for more options. Reduced-motion mode disables bubble animation and automatic hover playback.
+
+In the unlocked private library, open Settings → Automatic video sources to refresh one source or queue all sources. Active scans continue. Select Play in Molecule on a title with a local file, supported direct URL, or published provider embed.
+
+Library and Explore automatically group matching video titles or watch URLs on each refresh. The current filters apply first. Title matching ignores case and repeated whitespace. URL matching ignores fragments and common tracking parameters. A group favors a local file, then a direct video or preview, then an embed. Same-named videos can share a bubble even if their content differs. Source records and media files remain available.
+
+## Private Video Finder
+
+Install the agent dependencies with `py -m pip install -r requirements.txt`, then start Molecule with `py server.py` and choose a private-library PIN. Unlock the private library and open Settings → Video Finder. Choose Add a site and enter its address. Molecule saves the source on this PC, queues its first scan, and checks it hourly while running. You can also choose Web search and enter a topic. Results are saved in private Explore. Repeating a scan refreshes matching entries. Direct media and supported provider embeds open in Molecule; other results link to the original page.
+
+Web searches send the topic to external search providers. Website scans make signed-out requests to the source. Saved-source scans follow pagination and target up to 200 unique videos. The --scan-limit setting controls the page-check budget (default 25). For recurring scans, use Automatic video sources in the same settings screen.
+
+Private listings keep their scan position in library.sqlite3. For sources with a next page, Molecule queues the next batch after one minute while the private catalog contains fewer than 3,000 verified titles. After that it continues hourly. A completed listing starts again from its homepage on the next pass. Explore shows 60 tiles per page; search, sort and playback queues use the full catalog. The cache stores catalog metadata and remote media addresses. Playback and remote thumbnails still require the source.
