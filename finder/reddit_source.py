@@ -4,6 +4,8 @@ from urllib.parse import parse_qs, urlparse
 
 import requests
 
+from .formatting import format_duration
+
 UA = "VideoFinder/1.0 (Molecule Discovery; personal use)"  # Reddit requires a descriptive User-Agent
 SORTS = {"hot", "new", "top", "rising", "controversial", "best"}
 RANGES = {"hour", "day", "week", "month", "year", "all"}
@@ -38,8 +40,7 @@ def _video_from_post(d: dict) -> dict | None:
     play, dur, url = None, "", permalink
     if rv and rv.get("fallback_url"):
         play = rv["fallback_url"]  # mp4 for in-page preview (silent); download gets sound
-        s = rv.get("duration")
-        dur = f"{int(s)//60}:{int(s)%60:02d}" if s else ""
+        dur = format_duration(rv.get("duration"))
     else:
         ext = d.get("url_overridden_by_dest") or d.get("url") or ""
         host = urlparse(ext).netloc.lower().removeprefix("www.")
@@ -72,7 +73,7 @@ def fetch_listing(sub: str, sort: str, t: str, want: int = 40, max_pages: int = 
             r = requests.get(f"https://www.reddit.com/r/{sub}/{sort}.json", params=params,
                              headers={"User-Agent": UA}, timeout=15)
         except requests.RequestException as e:
-            raise RuntimeError(f"Couldn't reach Reddit: {str(e)[:100]}")
+            raise RuntimeError(f"Couldn't reach Reddit: {str(e)[:100]}") from e
         if r.status_code in (403, 429):
             raise RuntimeError("Reddit refused the request (it often blocks automated tools and "
                                "rate-limits quickly). Wait a minute and try again.")

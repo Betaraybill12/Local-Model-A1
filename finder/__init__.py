@@ -1,6 +1,8 @@
-from urllib.parse import parse_qs, urlparse
 import re
+from urllib.parse import parse_qs, urlparse
+
 from . import site_scraper
+
 
 def embed_url(url: str) -> str | None:
     """Turn a normal video page URL into an embeddable player URL (or None)."""

@@ -16,7 +16,7 @@ class ListingCompatibility(unittest.TestCase):
                 fixture = (f'<a href="{watch}"><img src="/cover.jpg"></a>'
                            f'<a href="{watch}" title="Sample film">Sample film</a>'
                            '<a href="/categories">Categories</a>')
-                page = site_scraper.scrape_site(origin, fetch=lambda url: (fixture, url))
+                page = site_scraper.scrape_site(origin, fetch=lambda url, html=fixture: (html, url))
                 cards = [decorate(row) for row in page["results"]]
                 self.assertEqual(len(cards), 1)
                 card = cards[0]

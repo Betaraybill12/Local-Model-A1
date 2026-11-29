@@ -6,12 +6,13 @@ import shutil
 import tempfile
 from urllib.parse import parse_qs, urlparse
 
+import _bootstrap  # noqa: F401  (must come first: puts the shared finder package on sys.path)
+
+# isort: split
+import site_scraper
 from flask import Flask, abort, jsonify, request, send_file, send_from_directory
 
-import reddit_source
-import safety
-import site_scraper
-import video_agent
+from finder import reddit_source, safety, video_agent
 
 VERSION = "v13"
 app = Flask(__name__, static_folder="static")

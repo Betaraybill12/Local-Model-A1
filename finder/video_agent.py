@@ -14,12 +14,14 @@ Usage:
 import argparse
 import json
 import os
+import re
 import sys
-from urllib.parse import urlparse
+from urllib.parse import parse_qsl, urlencode, urlparse
 
 from ddgs import DDGS
 
 from . import safety
+from .formatting import format_duration
 
 # Sites searched in addition to DuckDuckGo's general video index.
 VIDEO_SITES = ["youtube.com", "vimeo.com", "dailymotion.com", "archive.org", "ted.com"]
@@ -45,7 +47,7 @@ def youtube_search(query: str, n: int = 10) -> list[dict]:
             "title": e.get("title", ""),
             "url": f"https://www.youtube.com/watch?v={e['id']}",
             "source": "YouTube",
-            "duration": f"{int(d)//60}:{int(d)%60:02d}" if d else "",
+            "duration": format_duration(d),
             "description": (e.get("description") or "")[:200],
             "published": "",
         })
@@ -99,11 +101,31 @@ def search_videos(query: str, max_results: int = 10, site: str | None = None,
     return results
 
 
+TRACKING_PARAMS = re.compile(r"^(utm_.*|fbclid|gclid|dclid|msclkid|igshid|si|pp|feature|ref|ref_src)$", re.I)
+
+
+def dedupe_key(url: str) -> str:
+    """A canonical form of a result URL, so the same video found twice is only listed once.
+
+    Ignores the scheme, a leading www./m., fragments, trailing slashes and tracking parameters.
+    YouTube links keep only the video id, so a playlist or timestamp variant matches the plain link.
+    """
+    parts = urlparse(url.strip())
+    host = (parts.hostname or "").lower().removeprefix("www.").removeprefix("m.")
+    query = [(k, v) for k, v in parse_qsl(parts.query, keep_blank_values=True) if not TRACKING_PARAMS.match(k)]
+    if host in ("youtube.com", "youtube-nocookie.com") and parts.path == "/watch":
+        query = [(k, v) for k, v in query if k == "v"]
+    if host == "youtu.be" and len(parts.path.strip("/")) == 11:
+        host, parts, query = "youtube.com", parts._replace(path="/watch"), [("v", parts.path.strip("/"))]
+    return f"{host}{parts.path.rstrip('/')}?{urlencode(sorted(query))}" if query else f"{host}{parts.path.rstrip('/')}"
+
+
 def dedupe(results: list[dict]) -> list[dict]:
     seen, out = set(), []
     for r in results:
-        key = r["url"].split("&")[0].rstrip("/")
-        if r["url"] and key not in seen:
+        url = r.get("url") or ""
+        key = dedupe_key(url) if url else ""
+        if key and key not in seen:
             seen.add(key)
             out.append(r)
     return out
@@ -124,12 +146,16 @@ def rank_with_claude(query: str, results: list[dict]) -> list[dict]:
             "Return ONLY a JSON list, best match first, of objects "
             '{"i": <index>, "why": "<one short sentence>"}. Drop clearly irrelevant ones.')}],
     )
-    text = msg.content[0].text
+    text = next((block.text for block in msg.content if getattr(block, "type", "") == "text"), "")
     ranked = json.loads(text[text.index("["): text.rindex("]") + 1])
-    out = []
+    out, used = [], set()
     for item in ranked:
-        if 0 <= item["i"] < len(results):
-            out.append({**results[item["i"]], "why": item.get("why", "")})
+        # Skip malformed entries instead of losing the whole ranking.
+        index = item.get("i") if isinstance(item, dict) else None
+        if type(index) is int and 0 <= index < len(results) and index not in used:
+            used.add(index)
+            why = item.get("why")
+            out.append({**results[index], "why": why.strip()[:200] if isinstance(why, str) else ""})
     return out
 
 

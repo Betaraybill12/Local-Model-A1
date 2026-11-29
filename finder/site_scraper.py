@@ -1,48 +1,50 @@
-"""Find every video on a given web page."""
-from video_pages import FILTER_LABEL, is_listing
+"""Find every video on a given web page.
 
-import ipaddress
+Every automated request here announces itself honestly, honours robots.txt, stays on public
+addresses, and reports captcha / age-check / login pages instead of trying to get past them.
+"""
 import json
 import os
 import re
-import socket
 from urllib.parse import parse_qs, urljoin, urlparse
 
 import requests
 from bs4 import BeautifulSoup
 
-UA = "Mozilla/5.0 (compatible; VideoFinder/1.0)"
+from video_pages import FILTER_LABEL, is_listing
+
+from . import safety
+from .formatting import format_duration
+from .safety import PageBlocked, is_public_url  # noqa: F401  (re-exported for callers and tests)
+
+UA = f"Mozilla/5.0 (compatible; {safety.BOT_NAME}/1.0)"  # honest: says who we are
 MAX_BYTES = 3_000_000
 VIDEO_FILE = re.compile(r"\.(mp4|webm|ogv|ogg|m4v|mov)(\?|#|$)", re.I)
 
 
-def is_public_url(url: str) -> bool:
-    """http(s) only, and the host must resolve to public IPs (blocks localhost/LAN)."""
-    u = urlparse(url)
-    if u.scheme not in ("http", "https") or not u.hostname:
-        return False
-    try:
-        infos = socket.getaddrinfo(u.hostname, None)
-    except OSError:
-        return False
-    return all(ipaddress.ip_address(i[4][0]).is_global for i in infos)
-
-
 def fetch_html(url: str) -> tuple[str, str]:
-    """Download a page safely. Returns (html, final_url)."""
-    for _ in range(5):  # follow redirects manually so each hop is checked
+    """Download a page safely. Returns (html, final_url).
+
+    Redirects are followed by hand so every hop is checked against the public-address and
+    robots.txt rules. A captcha, age check, login wall or bot block raises PageBlocked.
+    """
+    for _ in range(5):
         if not is_public_url(url):
             raise ValueError("That URL isn't allowed (must be a public http/https site).")
+        if not safety.robots_allows(url):
+            raise ValueError(safety.ROBOTS_MESSAGE)
         r = requests.get(url, headers={"User-Agent": UA}, timeout=10,
                          allow_redirects=False, stream=True)
         if r.is_redirect:
             url = urljoin(url, r.headers.get("Location", ""))
             continue
+        body = r.raw.read(MAX_BYTES, decode_content=True).decode(r.encoding or "utf-8", errors="replace")
+        if r.status_code in (401, 403, 429, 451, 503):
+            raise PageBlocked(*safety.detect_block(body, r.status_code))
         r.raise_for_status()
         if "html" not in r.headers.get("Content-Type", "html"):
             raise ValueError("That URL isn't a web page.")
-        body = r.raw.read(MAX_BYTES, decode_content=True)
-        return body.decode(r.encoding or "utf-8", errors="replace"), url
+        return body, url
     raise ValueError("Too many redirects.")
 
 
@@ -330,12 +332,18 @@ def scrape_with_ytdlp(url: str, limit: int = 30) -> list[dict]:
         dur = e.get("duration")
         out.append({"title": e.get("title") or link, "url": link,
                     "source": urlparse(link).netloc.removeprefix("www."),
-                    "duration": f"{int(dur)//60}:{int(dur)%60:02d}" if dur else "",
+                    "duration": format_duration(dur),
                     "description": "", "published": ""})
     return out
 
 
 STREAM = re.compile(r"\.(m3u8|mpd|mp4|webm|m4v|mov)(\?|$)", re.I)
+
+
+def chromium_args() -> list[str]:
+    """Chromium's sandbox stays on unless it cannot work (running as root, or MOLECULE_NO_SANDBOX=1)."""
+    as_root = hasattr(os, "geteuid") and os.geteuid() == 0
+    return ["--no-sandbox"] if as_root or os.environ.get("MOLECULE_NO_SANDBOX") == "1" else []
 
 
 def scrape_rendered(url: str, allow_private: bool = False, timeout: int = 20) -> dict:
@@ -346,6 +354,8 @@ def scrape_rendered(url: str, allow_private: bool = False, timeout: int = 20) ->
     """
     from playwright.sync_api import sync_playwright
 
+    if not safety.robots_allows(url):
+        raise ValueError(safety.ROBOTS_MESSAGE)
     streams: dict[str, str] = {}
     host_ok: dict[str, bool] = {}
 
@@ -371,12 +381,12 @@ def scrape_rendered(url: str, allow_private: bool = False, timeout: int = 20) ->
         route.continue_()
 
     with sync_playwright() as pw:
-        browser = pw.chromium.launch(args=["--no-sandbox"],
+        browser = pw.chromium.launch(args=chromium_args(),
                                      executable_path=os.environ.get("CHROMIUM_PATH") or None)
         try:
             ctx = browser.new_context(
                 user_agent=("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
-                            "(KHTML, like Gecko) Chrome/124.0 Safari/537.36"),
+                            f"(KHTML, like Gecko) Chrome/124.0 Safari/537.36 {safety.BOT_NAME}/1.0"),
                 viewport={"width": 1280, "height": 900})
             page = ctx.new_page()
             page.route("**/*", handle)
@@ -438,6 +448,7 @@ def crawl_video_pages(html: str, base_url: str, limit: int = 12) -> list[dict]:
     """Open the individual video pages a listing links to and collect the video from each."""
     from concurrent.futures import ThreadPoolExecutor
 
+    limit = min(limit, safety.MAX_PAGES_CRAWLED)
     pages = find_video_pages(html, base_url, limit)
 
     def one(u: str):

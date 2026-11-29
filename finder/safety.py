@@ -7,10 +7,13 @@ What this module does
   4. Honest errors  - recognises captcha / age-check / login / bot-block pages and says so,
                       instead of pretending nothing was there. It never tries to get past them.
 """
+import ipaddress
 import re
+import socket
+import threading
 import time
 from collections import defaultdict, deque
-from urllib.parse import urlparse
+from urllib.parse import urljoin, urlparse
 from urllib.robotparser import RobotFileParser
 
 import requests
@@ -80,48 +83,105 @@ def clamp_count(value, default: int = 12) -> int:
 
 # ---------------------------------------------------------------------- request limiter
 _hits: dict[str, deque] = defaultdict(deque)
+_hits_lock = threading.Lock()
 
 
 def rate_limited(client: str, now: float | None = None) -> bool:
     """True if this client has used up its requests for the last minute."""
     now = time.monotonic() if now is None else now
-    q = _hits[client]
-    while q and now - q[0] > 60:
-        q.popleft()
-    if len(q) >= REQUESTS_PER_MINUTE:
-        return True
-    q.append(now)
-    return False
+    with _hits_lock:
+        q = _hits[client]
+        while q and now - q[0] > 60:
+            q.popleft()
+        if len(q) >= REQUESTS_PER_MINUTE:
+            return True
+        q.append(now)
+        return False
+
+
+# ---------------------------------------------------------------- public-address check
+def is_public_url(url: str) -> bool:
+    """http(s) only, and the host must resolve to public IPs (blocks localhost/LAN/metadata)."""
+    u = urlparse(url)
+    if u.scheme not in ("http", "https") or not u.hostname:
+        return False
+    try:
+        infos = socket.getaddrinfo(u.hostname, None)
+    except (OSError, UnicodeError):
+        return False
+    for info in infos:
+        try:
+            ip = ipaddress.ip_address(info[4][0].split("%")[0])  # drop an IPv6 scope id like fe80::1%eth0
+        except ValueError:
+            return False
+        if ip.version == 6 and ip.ipv4_mapped:
+            ip = ip.ipv4_mapped
+        if not ip.is_global:
+            return False
+    return True
 
 
 # ------------------------------------------------------------------------ robots.txt
-_robots: dict[str, RobotFileParser] = {}
+ROBOTS_TTL = 3600          # seconds a site's rules are remembered
+ROBOTS_MAX_REDIRECTS = 5   # RFC 9309 asks crawlers to follow at least five
+_robots: dict[str, tuple[float, RobotFileParser]] = {}
+_robots_lock = threading.Lock()
+
+
+def _fetch_robots(base: str) -> RobotFileParser:
+    """Download and parse base/robots.txt. Redirects are followed by hand so every hop is checked."""
+    rp = RobotFileParser()
+    url = base + "/robots.txt"
+    try:
+        for _ in range(ROBOTS_MAX_REDIRECTS + 1):
+            if not is_public_url(url):
+                rp.disallow_all = True      # never talk to private addresses on a stranger's behalf
+                return rp
+            r = requests.get(url, timeout=5, headers={"User-Agent": f"{BOT_NAME}/1.0"},
+                             allow_redirects=False)
+            if r.is_redirect:
+                url = urljoin(url, r.headers.get("Location", ""))
+                continue
+            if r.status_code == 200:
+                rp.parse(r.text.splitlines())
+            elif r.status_code in (401, 403) or r.status_code >= 500:
+                rp.disallow_all = True      # the site hides its rules, or is failing: stay away
+            else:
+                rp.allow_all = True         # 404 etc. = no robots.txt = no restrictions
+            return rp
+        rp.allow_all = True                 # a redirect loop is treated like "no robots.txt"
+    except requests.RequestException:
+        rp.allow_all = True
+    return rp
 
 
 def robots_allows(url: str) -> bool:
     """False if the site's robots.txt asks automated tools like ours to stay away from this page."""
     p = urlparse(url)
+    if not p.scheme or not p.netloc:
+        return False
     base = f"{p.scheme}://{p.netloc}"
-    rp = _robots.get(base)
-    if rp is None:
-        rp = RobotFileParser()
-        try:
-            r = requests.get(base + "/robots.txt", timeout=5,
-                             headers={"User-Agent": f"{BOT_NAME}/1.0"})
-            if r.status_code == 200:
-                rp.parse(r.text.splitlines())
-            elif r.status_code in (401, 403):
-                rp.disallow_all = True      # the site refuses to even show its rules
-            else:
-                rp.allow_all = True         # no robots.txt = no restrictions
-        except requests.RequestException:
-            rp.allow_all = True
-        _robots[base] = rp
-    return rp.can_fetch(BOT_NAME, url)
+    now = time.monotonic()
+    with _robots_lock:
+        cached = _robots.get(base)
+    if cached is None or cached[0] <= now:
+        cached = (now + ROBOTS_TTL, _fetch_robots(base))
+        with _robots_lock:
+            _robots[base] = cached
+    return cached[1].can_fetch(BOT_NAME, url)
 
 
 ROBOTS_MESSAGE = ("This site's robots.txt asks automated tools not to read this page, so the scraper "
                   "skipped it. Use Open original to watch it yourself.")
+
+
+class PageBlocked(ValueError):
+    """The page is a captcha / age check / login wall / bot block. We report it, never bypass it."""
+
+    def __init__(self, code: str, message: str):
+        super().__init__(message)
+        self.code, self.message = code, message
+
 
 # ------------------------------------------------------------- blocked-page detection
 # (code, message, patterns). Checked in this order. We only REPORT these pages.

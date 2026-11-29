@@ -1,39 +1,20 @@
-"""Find every video on a given web page."""
-import ipaddress
+"""Find every video on a given web page (the companion app's version: it never lists adult sites)."""
 import json
 import os
 import re
-import socket
 from urllib.parse import parse_qs, urljoin, urlparse
 
+import _bootstrap  # noqa: F401  (puts the shared finder package on sys.path)
 import requests
 from bs4 import BeautifulSoup
 
-import safety
+from finder import safety
+from finder.formatting import format_duration
+from finder.safety import PageBlocked, is_public_url  # noqa: F401  (re-exported: app.py uses them)
 
 UA = f"Mozilla/5.0 (compatible; {safety.BOT_NAME}/1.0)"  # honest: says who we are
-
-
-class PageBlocked(Exception):
-    """The page is a captcha / age check / login wall / bot block. We report it, never bypass it."""
-
-    def __init__(self, code: str, message: str):
-        super().__init__(message)
-        self.code, self.message = code, message
 MAX_BYTES = 3_000_000
 VIDEO_FILE = re.compile(r"\.(mp4|webm|ogv|ogg|m4v|mov)(\?|#|$)", re.I)
-
-
-def is_public_url(url: str) -> bool:
-    """http(s) only, and the host must resolve to public IPs (blocks localhost/LAN)."""
-    u = urlparse(url)
-    if u.scheme not in ("http", "https") or not u.hostname:
-        return False
-    try:
-        infos = socket.getaddrinfo(u.hostname, None)
-    except OSError:
-        return False
-    return all(ipaddress.ip_address(i[4][0]).is_global for i in infos)
 
 
 def fetch_html(url: str) -> tuple[str, str]:
@@ -41,6 +22,8 @@ def fetch_html(url: str) -> tuple[str, str]:
     for _ in range(5):  # follow redirects manually so each hop is checked
         if not is_public_url(url):
             raise ValueError("That URL isn't allowed (must be a public http/https site).")
+        if not safety.robots_allows(url):
+            raise ValueError(safety.ROBOTS_MESSAGE)
         r = requests.get(url, headers={"User-Agent": UA}, timeout=10,
                          allow_redirects=False, stream=True)
         if r.is_redirect:
@@ -48,8 +31,7 @@ def fetch_html(url: str) -> tuple[str, str]:
             continue
         body = r.raw.read(MAX_BYTES, decode_content=True).decode(r.encoding or "utf-8", errors="replace")
         if r.status_code in (401, 403, 429, 451, 503):
-            block = safety.detect_block(body, r.status_code)
-            raise PageBlocked(*block)
+            raise PageBlocked(*safety.detect_block(body, r.status_code))
         r.raise_for_status()
         if "html" not in r.headers.get("Content-Type", "html"):
             raise ValueError("That URL isn't a web page.")
@@ -177,12 +159,18 @@ def scrape_with_ytdlp(url: str, limit: int = 30) -> list[dict]:
         dur = e.get("duration")
         out.append({"title": e.get("title") or link, "url": link,
                     "source": urlparse(link).netloc.removeprefix("www."),
-                    "duration": f"{int(dur)//60}:{int(dur)%60:02d}" if dur else "",
+                    "duration": format_duration(dur),
                     "description": "", "published": ""})
     return out
 
 
 STREAM = re.compile(r"\.(m3u8|mpd|mp4|webm|m4v|mov)(\?|$)", re.I)
+
+
+def chromium_args() -> list[str]:
+    """Chromium's sandbox stays on unless it cannot work (running as root, or MOLECULE_NO_SANDBOX=1)."""
+    as_root = hasattr(os, "geteuid") and os.geteuid() == 0
+    return ["--no-sandbox"] if as_root or os.environ.get("MOLECULE_NO_SANDBOX") == "1" else []
 
 
 def scrape_rendered(url: str, allow_private: bool = False, timeout: int = 20) -> dict:
@@ -193,6 +181,8 @@ def scrape_rendered(url: str, allow_private: bool = False, timeout: int = 20) ->
     """
     from playwright.sync_api import sync_playwright
 
+    if not safety.robots_allows(url):
+        raise ValueError(safety.ROBOTS_MESSAGE)
     streams: dict[str, str] = {}
     host_ok: dict[str, bool] = {}
 
@@ -218,7 +208,7 @@ def scrape_rendered(url: str, allow_private: bool = False, timeout: int = 20) ->
         route.continue_()
 
     with sync_playwright() as pw:
-        browser = pw.chromium.launch(args=["--no-sandbox"],
+        browser = pw.chromium.launch(args=chromium_args(),
                                      executable_path=os.environ.get("CHROMIUM_PATH") or None)
         try:
             ctx = browser.new_context(
