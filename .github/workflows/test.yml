@@ -25,5 +25,7 @@ jobs:
         run: python -m pip install -r requirements-dev.txt
       - name: Lint
         run: ruff check .
+      - name: Validate the review-agent system
+        run: python .claude/skills/deep-review/scripts/validate.py --no-home
       - name: Test
         run: python -m pytest

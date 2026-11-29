@@ -1,0 +1,16 @@
+# Commands the review agents may run, beyond their built-in read-only set.
+#
+# By default the review agents can only run read-only commands (git status/diff/log/show, ls, grep, ...).
+# Running tests, linters or builds executes code from the repository you are reviewing, so it is off
+# until you say otherwise. To authorize a command, copy this file to
+#     .claude/review-allowed-commands.txt          (this project)   or
+#     ~/.claude/review-allowed-commands.txt        (every project)
+# and list one command prefix per line. A command is allowed when it starts with a listed prefix.
+# Redirection, chaining into other commands, and command substitution stay blocked regardless.
+#
+# Only list commands you trust to run in the repository being reviewed.
+#
+# python -m pytest
+# npm test --
+# ruff check
+# cargo test
