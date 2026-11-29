@@ -23,6 +23,14 @@ If these are ever merged, the module should take the caller's policy as an expli
 - `robots_allows()` no longer contacts private or loopback hosts when asked about a URL; it answers "no".
 - `server.py` checks the connected socket's address at connect time (`GuardedHTTPSConnection`), closing the window between name lookup and connection that a DNS-rebinding host could use. `--allow-private-hosts` turns this off, as it does the lookup check.
 
+### Scan pacing and rescheduling (r8)
+
+- Requests to one site are spaced by `max(0.5 s, robots.txt Crawl-delay)`, capped at 10 s, in `polite_pause()`. It is called inside `read_page` and the sitemap fetch, so no caller can skip it, and it is shared across scan threads.
+- A failed scan backs off 1, 2, 4, 8, 16 hours, then daily (`retry_delay`, stored in `auto_sources.failures`, added to existing databases on first start). Age-verification pauses do not count as failures; a success resets the count.
+- `next_discovery_pages` skips pages whose sitemap `lastmod` is not newer than the last visit, until 30 days have passed.
+- HEAD requests are answered with the headers GET would send and no body.
+- A Reddit 429 with `Retry-After` says how long to wait (capped at one hour).
+
 ### Other fixes
 
 - Durations of an hour or more were shown as `61:40`; they are now `1:01:40` (`finder.formatting`).

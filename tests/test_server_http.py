@@ -1,9 +1,11 @@
 """End-to-end checks of the Molecule HTTP server: sign-in, the private PIN, playback links,
 range requests, subtitles and the saved-link API."""
+import base64
 import re
+import socket
 import time
 
-from conftest import PIN
+from conftest import PASSWORD, PIN
 
 import server
 
@@ -233,3 +235,47 @@ def test_oembed_and_lookup_reject_unsupported_input_without_network(app):
 def test_unknown_paths_are_404(app):
     assert app.request('GET', '/etc/passwd')[0] == 404
     assert app.request('POST', '/nope', {})[0] == 404
+
+
+# ------------------------------------------------------------------------------- HEAD
+def test_head_requests_return_headers_without_a_body(app, media_dirs):
+    public, _ = media_dirs
+    (public / 'h.mp4').write_bytes(b'0123456789')
+    url = f'/play/{media_id(False, "h.mp4")}'
+    status, headers, body = app.request('HEAD', url)
+    assert (status, body) == (200, b'') and headers['content-length'] == '10' and headers['accept-ranges'] == 'bytes'
+    status, headers, body = app.request('HEAD', url, headers={'Range': 'bytes=2-5'})
+    assert (status, body, headers['content-range'], headers['content-length']) == (206, b'', 'bytes 2-5/10', '4')
+    assert app.request('HEAD', url, headers={'Range': 'bytes=99-'})[0] == 416
+    status, headers, body = app.request('HEAD', '/')
+    assert status == 200 and body == b'' and 'etag' in headers
+    assert app.request('HEAD', url, password=None)[0] == 401                  # HEAD needs the sign-in too
+    assert app.request('HEAD', f'/play/{media_id(True, "x.mp4")}')[0] == 404
+    assert app.request('GET', url)[2] == b'0123456789'                        # and GET still sends the body
+
+
+def raw_exchange(port, request):
+    """Send raw bytes and return everything the server writes until it closes the connection."""
+    with socket.create_connection(('127.0.0.1', port), timeout=10) as connection:
+        connection.sendall(request.encode())
+        received = b''
+        while chunk := connection.recv(65536):
+            received += chunk
+    head, _, body = received.partition(b'\r\n\r\n')
+    return head.decode(), body
+
+
+def test_head_responses_really_carry_no_body_on_the_wire(app, media_dirs):
+    """http.client throws away a HEAD body, so only a raw socket shows whether the server sent one."""
+    public, _ = media_dirs
+    (public / 'w.mp4').write_bytes(b'0123456789')
+    key = media_id(False, 'w.mp4')
+    login = base64.b64encode(f'owner:{PASSWORD}'.encode()).decode()
+    for path, extra in ((f'/play/{key}', ''), (f'/play/{key}', 'Range: bytes=2-5\r\n'), ('/', ''),
+                        ('/api/settings', '')):
+        request = f'HEAD {path} HTTP/1.1\r\nHost: x\r\nAuthorization: Basic {login}\r\n{extra}\r\n'
+        head, body = raw_exchange(app.port, request)
+        assert head.split()[1] in ('200', '206'), (path, head)
+        assert 'Content-Length' in head and body == b'', (path, body[:40])
+    head, body = raw_exchange(app.port, f'GET /play/{key} HTTP/1.1\r\nHost: x\r\nAuthorization: Basic {login}\r\n\r\n')
+    assert body == b'0123456789'

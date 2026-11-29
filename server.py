@@ -22,6 +22,7 @@ import threading
 import time
 import xml.etree.ElementTree as ET
 from collections import deque
+from datetime import datetime, timezone
 from html.parser import HTMLParser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -259,6 +260,8 @@ def init_database():
         if 'listing_cursor' not in {row[1] for row in db.execute('PRAGMA table_info(auto_sources)')}:
             db.execute('ALTER TABLE auto_sources ADD COLUMN listing_cursor TEXT')
             db.execute('ALTER TABLE auto_sources ADD COLUMN listing_offset INTEGER NOT NULL DEFAULT 0')
+        if 'failures' not in {row[1] for row in db.execute('PRAGMA table_info(auto_sources)')}:
+            db.execute('ALTER TABLE auto_sources ADD COLUMN failures INTEGER NOT NULL DEFAULT 0')
         columns = {row[1] for row in db.execute('PRAGMA table_info(links)')}
         for name in ('preview', 'overview', 'duration', 'embed', 'poster'):
             if name not in columns:
@@ -608,6 +611,38 @@ def robots_allows(url):
     return robots_policy(url).can_fetch(url, 'Molecule')
 
 
+MIN_CRAWL_DELAY = 0.5      # seconds between requests to one site, whatever robots.txt says
+MAX_CRAWL_DELAY = 10.0     # a larger Crawl-delay is honoured up to this, so one scan cannot stall for minutes
+host_clock = {}
+host_clock_lock = threading.Lock()
+
+
+def crawl_delay(url):
+    """Seconds to leave between requests to this site: its robots.txt Crawl-delay, within our limits."""
+    try:
+        requested = robots_policy(url).crawl_delay('Molecule')
+    except (OSError, ValueError):
+        requested = None
+    try:
+        requested = float(requested or 0)
+    except (TypeError, ValueError):
+        requested = 0.0
+    return min(MAX_CRAWL_DELAY, max(MIN_CRAWL_DELAY, requested))
+
+
+def polite_pause(url):
+    """Wait until it is polite to make the next request to this site. Safe to call from several scan
+    threads: each caller reserves the next free slot for the host."""
+    delay = crawl_delay(url)
+    key = site_key(url)
+    with host_clock_lock:
+        now = time.monotonic()
+        start = max(now, host_clock.get(key, 0.0))
+        host_clock[key] = start + delay
+    if start > now:
+        time.sleep(start - now)
+
+
 def robots_sitemaps(url):
     return [address for address in robots_policy(url).sitemaps
             if public_https_url(address) and site_key(address) == site_key(url)][:3]
@@ -649,9 +684,10 @@ def read_page(source):
     require_public_host(source)
     if not robots_allows(source):
         raise ValueError('Blocked by robots.txt.')
+    polite_pause(source)
     request = Request(source, headers={'Accept': 'text/html', 'User-Agent': CRAWLER_AGENT})
     with crawl_opener(PageRedirect()).open(request, timeout=10) as response:
-        if response.headers.get_content_type() != 'text/html':
+        if response.headers.get_content_type() not in ('text/html', 'application/xhtml+xml'):
             raise ValueError('Response is not an HTML page.')
         limit = 4 * 1024 * 1024
         raw = response.read(limit + 1)
@@ -802,7 +838,6 @@ def read_listing(url, pages=3):
             break
         page.next = None
         seen.add(following)
-        time.sleep(0.5)
         try:
             final_url, document = read_page(following)
         except (OSError, ValueError):
@@ -819,7 +854,6 @@ def map_portal(home, prefix, warnings=None):
         if url == home or (prefix != '/' and urlsplit(url).path.startswith(prefix)):
             continue
         try:
-            time.sleep(0.5)
             sections.append((url, label, read_listing(url)))
         except (OSError, ValueError) as error:
             detail = f'{label} ({section_failure(error)})'
@@ -854,9 +888,8 @@ def discover_sitemap(source, prefix):
         sitemap = pending.pop()
         if sitemap in seen:
             continue
-        if seen:
-            time.sleep(0.5)
         seen.add(sitemap)
+        polite_pause(sitemap)
         limit = 2 * 1024 * 1024
         request = Request(sitemap, headers={'Accept': 'application/xml,text/xml', 'User-Agent': CRAWLER_AGENT})
         with opener.open(request, timeout=10) as response:
@@ -890,12 +923,35 @@ def discover_sitemap(source, prefix):
     return pages
 
 
-def next_discovery_pages(pages, limit):
+RECHECK_AFTER = 30 * 86400   # an unchanged page is still looked at again after this long (refreshes artwork)
+
+
+def sitemap_time(stamp):
+    """A sitemap <lastmod> value as epoch seconds, or None when it is missing or unreadable."""
+    if not isinstance(stamp, str) or not stamp.strip():
+        return None
+    try:
+        when = datetime.fromisoformat(stamp.strip().replace('Z', '+00:00'))
+    except ValueError:
+        return None
+    return (when if when.tzinfo else when.replace(tzinfo=timezone.utc)).timestamp()
+
+
+def next_discovery_pages(pages, limit, now=None):
+    """Pick the pages to check next: never-visited first, newest first, then the longest-unvisited.
+
+    A page the sitemap says has not changed since our last visit is left alone until RECHECK_AFTER has
+    passed, so a large site settles instead of being fetched again on every pass."""
+    now = time.time() if now is None else now
     with connect() as db:
         visited = dict(db.execute('SELECT url, checked FROM sitemap_visits'))
     stamps = pages if isinstance(pages, dict) else {}
-    # Newest sitemap entries first, then unvisited pages ahead of visited ones (the sorts are stable).
-    ordered = sorted(pages, key=lambda url: stamps.get(url) or '', reverse=True)
+
+    def unchanged(url):
+        seen, changed = visited.get(url), sitemap_time(stamps.get(url))
+        return bool(seen) and changed is not None and changed <= seen and now - seen < RECHECK_AFTER
+
+    ordered = sorted((url for url in pages if not unchanged(url)), key=lambda url: stamps.get(url) or '', reverse=True)
     ordered.sort(key=lambda url: visited.get(url, 0))
     return ordered[:limit]
 
@@ -954,8 +1010,6 @@ def run_import():
                                           args.discovery_limit)
         visits = []
         for number, source in enumerate(pages + discovered, 1):
-            if number > 1:
-                time.sleep(0.5)
             try:
                 found = catalog_page(source, args.include_page_media)
             except (OSError, ValueError):
@@ -1059,7 +1113,7 @@ def sync_source(home, prefix):
             try:
                 batch = reddit_source.fetch_listing(sub, sort, period, want=200, max_pages=min(args.scan_limit, 4))
             except RuntimeError as error:
-                return str(error)
+                raise ScanFailed(str(error)) from error
             rows, _ = safety.filter_results(batch['results'])
             count = store_catalog(catalog_rows([decorate(row) for row in rows]), verified=True)
             return f'Reddit scan found or refreshed {count} videos.'
@@ -1105,8 +1159,6 @@ def sync_source(home, prefix):
                     listing = None
             if len(found) >= 200:
                 break
-            if listing and listing not in visited:
-                time.sleep(0.5)
     except ModuleNotFoundError as error:
         warnings.append(f'Video Finder module {error.name!r} is missing. Run py -m pip install -r requirements.txt from the Molecule folder.')
     except (ValueError, OSError) as error:
@@ -1127,7 +1179,6 @@ def sync_source(home, prefix):
     candidates = map_portal(home, prefix, warnings)
     try:
         for sitemap in robots_sitemaps(home):
-            time.sleep(0.5)
             candidates.update(discover_sitemap(sitemap, prefix))
     except (OSError, ValueError, ET.ParseError) as error:
         warnings.append(f'sitemap ({section_failure(error)})')
@@ -1140,7 +1191,6 @@ def sync_source(home, prefix):
         with connect() as db:
             db.execute('UPDATE auto_sources SET status=? WHERE url=?',
                        (f'Checking page {number} of {len(pages)}. {len(entries)} videos found so far.', home))
-        time.sleep(0.5)
         try:
             found = catalog_page(page, True)
             if not found:
@@ -1207,6 +1257,51 @@ def claim_source():
     return None
 
 
+class ScanFailed(Exception):
+    """A scan could not complete for a reason worth showing to the user as-is."""
+
+
+RETRY_BASE = 3600      # first retry after a failed scan
+RETRY_MAX = 86400      # a source that keeps failing is tried once a day, not once an hour
+
+
+def retry_delay(failures):
+    """Seconds to wait after this many failed scans in a row: 1, 2, 4, 8, 16 hours, then daily."""
+    return min(RETRY_MAX, RETRY_BASE * 2 ** max(0, failures - 1))
+
+
+def describe_delay(seconds):
+    hours = round(seconds / 3600)
+    return f'{hours} hour' + ('' if hours == 1 else 's')
+
+
+def record_scan_result(source, status, outcome):
+    """Store a finished scan's status and schedule the next one.
+
+    outcome is 'ok', 'failed' or 'paused'. A failure backs off (see retry_delay) so a dead, blocking or
+    misconfigured site is not asked again every hour; a success resets the count."""
+    with connect() as db:
+        row = db.execute('SELECT listing_cursor,listing_offset,failures FROM auto_sources WHERE id=?',
+                         (source[0],)).fetchone()
+        if row is None:                       # the source was removed while it was being scanned
+            return
+        failures = row[2]
+        if outcome == 'paused':
+            next_run = -1
+        elif outcome == 'failed':
+            failures += 1
+            delay = retry_delay(failures)
+            status += f' Retrying in {describe_delay(delay)}.'
+            next_run = time.time() + delay
+        else:
+            failures = 0
+            filling = row[0] and tuple(row[:2]) != tuple(source[3:5]) and db.execute(
+                'SELECT count(*) FROM links WHERE private_library=1 AND verified_video=1').fetchone()[0] < 3000
+            next_run = time.time() + (60 if filling else 3600)
+        db.execute('UPDATE auto_sources SET status=?,next_run=?,failures=? WHERE id=?',
+                   (status, next_run, failures, source[0]))
+
+
 def sync_worker():
     while True:
         sync_wakeup.clear()
@@ -1214,26 +1309,22 @@ def sync_worker():
         try:
             source = claim_source()
             if source:
+                outcome = 'ok'
                 try:
-                    paused = False
                     status = sync_source(source[1], source[2])
                 except AgeVerificationRequired:
-                    paused = True
+                    outcome = 'paused'
                     status = 'Age verification required. Open the provider to complete its check. Background scans use a separate signed-out session.'
+                except ScanFailed as error:
+                    outcome, status = 'failed', str(error)
                 except (OSError, ValueError) as error:
-                    status = f'Site check failed: {section_failure(error)}. Next scheduled check in one hour.'
+                    outcome, status = 'failed', f'Site check failed: {section_failure(error)}.'
                 except ModuleNotFoundError as error:
                     status = (f'Missing Python module {error.name!r}. Extract the complete Molecule ZIP, '
                               'run py -m pip install -r requirements.txt, restart Molecule, then refresh this source.')
                 except Exception as error:
-                    status = f'Could not finish checking this site ({type(error).__name__}). Will retry.'
-                with connect() as db:
-                    checkpoint = db.execute('SELECT listing_cursor,listing_offset FROM auto_sources WHERE id=?',
-                                            (source[0],)).fetchone()
-                    filling = checkpoint and checkpoint[0] and checkpoint != source[3:] and db.execute(
-                        'SELECT count(*) FROM links WHERE private_library=1 AND verified_video=1').fetchone()[0] < 3000
-                    db.execute('UPDATE auto_sources SET status=?,next_run=? WHERE id=?',
-                               (status, -1 if paused else time.time() + (60 if filling else 3600), source[0]))
+                    outcome, status = 'failed', f'Could not finish checking this site ({type(error).__name__}). Will retry.'
+                record_scan_result(source, status, outcome)
                 continue
         except sqlite3.Error:
             pass
@@ -1346,6 +1437,7 @@ auth_lock = threading.Lock()
 
 class Handler(BaseHTTPRequestHandler):
     timeout = 60
+    head_only = False      # set for HEAD requests: send the same headers as GET, but no body
 
     def setup(self):
         if tls:
@@ -1414,6 +1506,8 @@ class Handler(BaseHTTPRequestHandler):
         for name, value in headers:
             self.send_header(name, value)
         self.end_headers()
+        if self.head_only:
+            return
         try:
             self.wfile.write(payload)
         except OSError:
@@ -1431,6 +1525,11 @@ class Handler(BaseHTTPRequestHandler):
             self.end_headers()
             return
         self.reply(document['body'], kind='text/html; charset=utf-8', headers=headers)
+
+    def do_HEAD(self):
+        # Some TV and cast browsers probe media with HEAD before streaming it.
+        self.head_only = True
+        self.do_GET()
 
     def do_GET(self):
         if not self.authorized():
@@ -1737,6 +1836,8 @@ class Handler(BaseHTTPRequestHandler):
             if requested:
                 self.send_header('Content-Range', f'bytes {start}-{end}/{size}')
             self.end_headers()
+            if self.head_only:
+                return
             try:
                 if not requested:
                     shutil.copyfileobj(file, self.wfile)

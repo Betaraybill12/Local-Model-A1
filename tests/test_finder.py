@@ -323,6 +323,15 @@ def test_reddit_posts_become_videos_and_adult_posts_are_left_out(monkeypatch):
     assert log[0][1]['headers']['User-Agent'].startswith('VideoFinder/1.0 (Molecule Discovery')
 
 
+def test_reddit_rate_limit_says_how_long_to_wait(monkeypatch):
+    serve(monkeypatch, {'https://www.reddit.com/r/s/hot.json': FakeResponse(429, headers={'Retry-After': '45'})})
+    with pytest.raises(RuntimeError, match='about 45 seconds'):
+        reddit_source.fetch_listing('s', 'hot', 'day')
+    serve(monkeypatch, {'https://www.reddit.com/r/s/hot.json': FakeResponse(429, headers={'Retry-After': '999999'})})
+    with pytest.raises(RuntimeError, match='about 3600 seconds'):              # an absurd value is capped
+        reddit_source.fetch_listing('s', 'hot', 'day')
+
+
 @pytest.mark.parametrize('status,words', [(429, 'refused'), (403, 'refused'), (404, 'Couldn')])
 def test_reddit_errors_are_readable(monkeypatch, status, words):
     serve(monkeypatch, {'https://www.reddit.com/r/s/hot.json': FakeResponse(status)})

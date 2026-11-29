@@ -288,6 +288,8 @@ def test_listing_pages_follow_next_links_on_the_same_site(monkeypatch):
 # ------------------------------------------------------------------------- sitemaps
 def fake_sitemaps(documents):
     def handler(request):
+        if request.full_url not in documents and request.full_url.endswith('/robots.txt'):
+            return urllib.error.HTTPError(request.full_url, 404, 'Not Found', {}, None)   # no robots.txt: no rules
         document = documents[request.full_url]
         return Body(document if isinstance(document, bytes) else document.encode())
     return FakeOpener(handler)
@@ -425,3 +427,162 @@ def test_subtitle_conversion(tmp_path):
     huge.write_bytes(b'x' * (2 * 1024 * 1024 + 1))
     with pytest.raises(ValueError):
         server.subtitles_as_vtt(huge)
+
+
+# ------------------------------------------------------------- polite crawling (Crawl-delay)
+def robots_file(monkeypatch, text):
+    server.robots_cache.clear()
+    server.robots_failures.clear()
+    monkeypatch.setattr(server, 'crawl_opener', lambda *h: FakeOpener(lambda r: Body(text.encode())))
+
+
+@pytest.mark.parametrize('rules,expected', [
+    ('User-agent: *\nCrawl-delay: 3\n', 3.0),
+    ('User-agent: Molecule\nCrawl-delay: 2.5\n\nUser-agent: *\nCrawl-delay: 9\n', 2.5),
+    ('User-agent: *\nCrawl-delay: 120\n', server.MAX_CRAWL_DELAY),      # a huge delay is capped
+    ('User-agent: *\nCrawl-delay: 0.1\n', server.MIN_CRAWL_DELAY),      # we never go faster than our floor
+    ('User-agent: *\nDisallow: /x\n', server.MIN_CRAWL_DELAY),
+])
+def test_crawl_delay_follows_robots_txt_within_limits(monkeypatch, robots_env, rules, expected):
+    robots_file(monkeypatch, rules)
+    assert server.crawl_delay('https://s.example/page') == expected
+
+
+def test_crawl_delay_falls_back_to_the_floor_when_robots_cannot_be_read(monkeypatch, robots_env):
+    monkeypatch.setattr(server, 'crawl_opener', lambda *h: FakeOpener(lambda r: urllib.error.URLError('down')))
+    assert server.crawl_delay('https://s.example/page') == server.MIN_CRAWL_DELAY
+
+
+def test_polite_pause_spaces_requests_per_site(monkeypatch, robots_env):
+    robots_file(monkeypatch, 'User-agent: *\nCrawl-delay: 4\n')
+    clock, slept = [1000.0], []
+    monkeypatch.setattr(server.time, 'monotonic', lambda: clock[0])
+    monkeypatch.setattr(server.time, 'sleep', lambda seconds: (slept.append(seconds), clock.__setitem__(0, clock[0] + seconds)))
+    server.host_clock.clear()
+    server.polite_pause('https://a.example/1')                  # first request to a site: no wait
+    assert slept == []
+    server.polite_pause('https://a.example/2')                  # the next one waits out the Crawl-delay
+    assert slept == [4.0]
+    clock[0] += 10                                              # time passes on its own: no extra wait
+    server.polite_pause('https://a.example/3')
+    assert slept == [4.0]
+    server.polite_pause('https://www.a.example/4')              # www. is the same site
+    assert slept == [4.0, 4.0]
+    server.polite_pause('https://b.example/1')                  # other sites are independent
+    assert slept == [4.0, 4.0]
+
+
+def test_page_reads_are_paced_and_accept_xhtml(monkeypatch, allow_private):
+    paced = []
+
+    class XhtmlBody(Body):
+        headers = type('H', (), {'get_content_type': lambda self: 'application/xhtml+xml',
+                                 'get_content_charset': lambda self: 'utf-8'})()
+
+    monkeypatch.setattr(server, 'robots_allows', lambda url: True)
+    monkeypatch.setattr(server, 'polite_pause', paced.append)
+    monkeypatch.setattr(server, 'crawl_opener', lambda *h: FakeOpener(lambda r: XhtmlBody(b'<html><title>x</title></html>')))
+    final, document = server.read_page('https://s.example/page')
+    assert paced == ['https://s.example/page'] and '<title>x</title>' in document
+
+
+# ------------------------------------------------------------------ sitemap freshness
+@pytest.mark.parametrize('stamp,expected', [
+    ('2024-01-02', 1704153600.0), ('2024-01-02T00:00:00Z', 1704153600.0), ('2024-01-02T01:00:00+01:00', 1704153600.0),
+    ('2024-01-02T00:00:00', 1704153600.0), ('', None), (None, None), ('yesterday', None), ('2024-13-45', None)])
+def test_sitemap_times(stamp, expected):
+    assert server.sitemap_time(stamp) == expected
+
+
+def test_unchanged_pages_are_left_alone_until_the_recheck_interval(db):
+    day = 86400
+    now = 1_700_000_000.0
+    with server.connect() as conn:
+        conn.executemany('INSERT INTO sitemap_visits VALUES (?,?)', [
+            ('https://s.example/watch/same', now - 5 * day),        # visited after its lastmod -> unchanged
+            ('https://s.example/watch/edited', now - 5 * day),      # lastmod is newer than the visit
+            ('https://s.example/watch/nostamp', now - 5 * day),     # no lastmod: cannot tell, so it is rechecked
+            ('https://s.example/watch/stale', now - 40 * day)])     # unchanged but not looked at for 40 days
+    iso = lambda t: __import__('datetime').datetime.fromtimestamp(t, __import__('datetime').timezone.utc).isoformat()  # noqa: E731
+    pages = {'https://s.example/watch/same': iso(now - 9 * day), 'https://s.example/watch/edited': iso(now - day),
+             'https://s.example/watch/nostamp': '', 'https://s.example/watch/stale': iso(now - 90 * day),
+             'https://s.example/watch/new': iso(now - 100 * day)}
+    picked = server.next_discovery_pages(pages, 10, now=now)
+    assert picked[0] == 'https://s.example/watch/new'                      # never visited comes first
+    assert 'https://s.example/watch/same' not in picked
+    assert set(picked) == {'https://s.example/watch/new', 'https://s.example/watch/stale',
+                           'https://s.example/watch/edited', 'https://s.example/watch/nostamp'}
+    assert picked.index('https://s.example/watch/stale') < picked.index('https://s.example/watch/edited')  # longest-unvisited first
+    assert server.next_discovery_pages(pages, 2, now=now)[0] == 'https://s.example/watch/new' and len(server.next_discovery_pages(pages, 2, now=now)) == 2
+
+
+# ----------------------------------------------------------------- scan failure backoff
+@pytest.mark.parametrize('failures,seconds', [(0, 3600), (1, 3600), (2, 7200), (3, 14400), (4, 28800), (5, 57600),
+                                              (6, 86400), (20, 86400)])
+def test_retry_delay_doubles_then_settles_at_a_day(failures, seconds):
+    assert server.retry_delay(failures) == seconds
+
+
+def test_describe_delay():
+    assert [server.describe_delay(s) for s in (3600, 7200, 86400)] == ['1 hour', '2 hours', '24 hours']
+
+
+def source_row(home='https://s.example/'):
+    server.save_source(home, '/watch/')
+    with server.connect() as conn:
+        return conn.execute('SELECT id,url,prefix,listing_cursor,listing_offset FROM auto_sources WHERE url=?', (home,)).fetchone()
+
+
+def schedule(source_id):
+    with server.connect() as conn:
+        return conn.execute('SELECT status,next_run,failures FROM auto_sources WHERE id=?', (source_id,)).fetchone()
+
+
+def test_failing_sources_back_off_and_recover(db):
+    source = source_row()
+    seen = []
+    for expected_hours in (1, 2, 4):
+        before = time.time()
+        server.record_scan_result(source, 'Site check failed: HTTP 503.', 'failed')
+        status, next_run, failures = schedule(source[0])
+        seen.append(failures)
+        assert status.endswith(f'Retrying in {expected_hours} hour' + ('' if expected_hours == 1 else 's') + '.')
+        assert next_run == pytest.approx(before + expected_hours * 3600, abs=5)
+    assert seen == [1, 2, 3]
+    server.record_scan_result(source, 'Video Finder found or refreshed 4 videos.', 'ok')
+    status, next_run, failures = schedule(source[0])
+    assert failures == 0 and 'Retrying' not in status and next_run == pytest.approx(time.time() + 3600, abs=5)
+
+
+def test_paused_and_removed_sources(db):
+    source = source_row()
+    server.record_scan_result(source, 'Age verification required.', 'failed')
+    server.record_scan_result(source, 'Age verification required.', 'paused')
+    status, next_run, failures = schedule(source[0])
+    assert next_run == -1 and failures == 1                         # waits for the user; the count is untouched
+    with server.connect() as conn:
+        conn.execute('DELETE FROM auto_sources WHERE id=?', (source[0],))
+    server.record_scan_result(source, 'finished after removal', 'ok')   # must not raise or resurrect anything
+
+
+def test_reddit_failures_count_as_failures(db, monkeypatch):
+    from finder import reddit_source
+    monkeypatch.setattr(server, 'robots_allows', lambda url: True)
+
+    def refuse(*a, **k):
+        raise RuntimeError('Reddit is rate-limiting requests. Try again in about 30 seconds.')
+
+    monkeypatch.setattr(reddit_source, 'fetch_listing', refuse)
+    with pytest.raises(server.ScanFailed, match='rate-limiting'):
+        server.sync_source('https://www.reddit.com/r/videos/top/?t=week', '/')
+
+
+def test_upgrade_adds_the_failure_counter_to_an_existing_database(tmp_path, monkeypatch):
+    monkeypatch.setattr(server, 'database', tmp_path / 'old.sqlite3')
+    with server.connect() as conn:
+        conn.execute("CREATE TABLE auto_sources (id INTEGER PRIMARY KEY AUTOINCREMENT, url TEXT UNIQUE NOT NULL, prefix TEXT NOT NULL, "
+                     "next_run REAL NOT NULL DEFAULT 0, status TEXT NOT NULL DEFAULT 'Queued')")
+        conn.execute("INSERT INTO auto_sources (url,prefix) VALUES ('https://keep.example/','/')")
+    server.init_database()
+    with server.connect() as conn:
+        assert conn.execute('SELECT url,failures FROM auto_sources').fetchall() == [('https://keep.example/', 0)]

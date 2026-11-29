@@ -74,6 +74,9 @@ def fetch_listing(sub: str, sort: str, t: str, want: int = 40, max_pages: int = 
                              headers={"User-Agent": UA}, timeout=15)
         except requests.RequestException as e:
             raise RuntimeError(f"Couldn't reach Reddit: {str(e)[:100]}") from e
+        wait = str(getattr(r, "headers", {}).get("Retry-After", "")).strip()
+        if r.status_code == 429 and wait.isdigit():
+            raise RuntimeError(f"Reddit is rate-limiting requests. Try again in about {min(int(wait), 3600)} seconds.")
         if r.status_code in (403, 429):
             raise RuntimeError("Reddit refused the request (it often blocks automated tools and "
                                "rate-limits quickly). Wait a minute and try again.")
