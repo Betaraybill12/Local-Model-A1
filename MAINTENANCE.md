@@ -56,3 +56,12 @@ Found by walking the real UI (headless browser) through the private library, the
 - **Sources:** feeds (RSS 2.0, RSS 1.0, Atom, Media RSS, podcasts), YouTube channel and playlist feeds, Internet Archive collections and searches, and feed autodiscovery from pages. They share `read_document()`, which applies the same public-host, robots.txt, pacing and redirect rules as page reads; XML with a document type declaration is refused.
 
 Not covered by an automated browser test: the front-end changes were verified by driving the UI with a headless browser, but the repository has no browser test suite, and the feed, YouTube and Internet Archive scans are tested against fixtures, not the live services.
+
+## Interface redesign (build r10)
+
+- **No bubble design.** The circular masked tiles, the five animated `.jelly` blobs, the hero's floating orb and the drifting backdrop are gone. Tiles are portrait (2:3), six across (`--cols`), with a frosted caption; the backdrop is still. The layered, mutually overriding stylesheet was replaced by one consolidated block.
+- **Liquid glass** is a CSS approximation (blur, saturation, a bright rim, an inner highlight, soft lift). It does not refract. Translucency falls back to solid fills under `prefers-reduced-transparency` or when `backdrop-filter` is unsupported.
+- **Layout** follows the supplied reference: a left glass rail (a bottom tab bar under 900 px), round search and private-library buttons, a Home view with a welcome banner and category tiles. Category tiles only link to things that exist (Videos, Audio, Streaming, Explore). The reference's Collections and Photos were not built because the app has no such features. The emblem is the supplied artwork (favicon, touch icon, splash); the sidebar glyph is a vector redrawing of it.
+- **The player is a floating window**, not a modal `<dialog>`. It uses `show()`, so everything else stays interactive. Consequences handled in code: a playing player must not count as an open modal (the `/` shortcut and Explore polling check `dialog[open]:not(#player)`), and the player's keyboard shortcuts only apply while focus is inside it, otherwise Space and the arrows could never scroll the page.
+- **Tile colors** are limited to hues 200 to 309 so they stay within the interface palette.
+- `tests/test_ui_contract.py` pins these promises statically (and the Search shortcut, which was once pointed at Home by a careless bulk edit). The visual and interaction checks were done by driving a real headless browser; the repository has no browser test suite.

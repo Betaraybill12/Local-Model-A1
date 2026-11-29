@@ -43,7 +43,7 @@ Sort by **A–Z** or **Newest first**. Public local files resume where you stopp
 
 **Subtitles:** put `.srt` or `.vtt` files next to a video with the same name, for example `Movie.mp4`, `Movie.srt` and `Movie.en.srt`. Molecule converts them to WebVTT and lists them under the player's captions button (files up to 2 MiB, up to 10 per video; symlinks are ignored). The private library's subtitles use the same six-hour playback link as its videos.
 
-**Player controls:** Space or K play and pause, Left and Right (or J and L) skip 10 seconds, F fullscreen, M mute, N next title in a Play all queue. A speed menu (0.5× to 2×, remembered between titles) and picture-in-picture sit above the video.
+**The player window:** a tile opens a floating glass window, larger than a browser's own picture-in-picture, docked at the bottom right. It never blocks the page, so you can keep browsing, searching and starting other titles while it plays (a new title replaces the one playing). Drag its title bar to move it, drag the corner grip to resize it (it keeps 16:9), choose **Expand** (or double-click the title bar) for a near-full-screen view and **Restore** to shrink it, and **Close** or Esc to end it. Esc first restores an expanded window, then closes it. **Pop out** hands the video to the browser's own always-on-top picture-in-picture window. Molecule remembers where you put the window and how big it is, in that browser only. On a phone the window docks above the tab bar. **Player controls:** Space or K play and pause, Left and Right (or J and L) skip 10 seconds, F fullscreen, M mute, N next title in a Play all queue. These keys act while the player window has focus (it takes focus when it opens); click elsewhere on the page and they go back to scrolling and typing as usual. A speed menu (0.5× to 2×, remembered between titles) sits in the window.
 
 ## YouTube, Vimeo, Dailymotion, Internet Archive, Twitch and Reddit
 
@@ -76,7 +76,7 @@ Open a saved link's details to **edit** its title, provider, address or free fla
 
 ## Browsing Molecule
 
-Use the glass navigation bar to switch between Library, Explore and Settings. The Library lists your files and every saved link, in the private library too, including links that can only open on a provider's site; Explore is a grid of videos that can play or be opened. Select a circular title to open its preview, then play the file or open the provider. TMDB results can show a poster and synopsis when available. The splash and ambient animation follow your device’s reduced-motion setting.
+The glass rail on the left (a tab bar along the bottom on a phone) switches between **Home**, **Library**, **Explore**, **Search** and **Settings**; the round buttons at the top right are a search shortcut and the private-library lock. Home greets you with four tiles (Videos, Audio, Streaming, Explore) that take you to that part of the library, then Continue watching and Recently added. The Library lists your files, audio and every saved link, in the private library too, including links that can only open on a provider's site; Explore is a grid of videos that can play or be opened. Everything is shown as portrait tiles, six across on a wide screen and fewer as the window narrows (four, three, then two). Select a tile and it plays at once in a floating window (below); a title that cannot play inside Molecule opens its details instead, where you can open the provider, edit it or remove it. TMDB results can show a poster and synopsis when available. The look is deep navy with translucent "liquid glass" panels: a blurred, saturated, translucent fill with a bright edge. It is built from CSS blur and highlights, so it works in any current browser but does not bend the light behind it. The splash and animations follow your device’s reduced-motion setting, and translucency becomes solid where the device asks for reduced transparency or cannot blur.
 
 If upgrading an earlier version, stop the server and extract all files from the update into the existing Molecule folder, including the finder package, then run `py -m pip install -r requirements.txt`. Keep your media folders and `library.sqlite3` there. On upgrade, general saved links and provider shortcuts remain available. Earlier private catalog entries and source lists are archived in the database and excluded from browsing and scanning. The new private library uses the personal-media folder and starts with no configured sources. This version also adds an `added` column and an index to `links` the first time it starts; existing rows are kept.
 
@@ -171,7 +171,7 @@ Open any title with **Play in Molecule** to use the same video player for local 
 
 ### Explore source portals
 
-Explore blends local videos and imported watch pages from the current library into a single grid of circular video tiles. Use the source and section filters to narrow that grid. Private videos appear after unlocking the private library.
+Explore blends local videos and imported watch pages from the current library into a single grid of video tiles. Use the source and section filters to narrow that grid. Private videos appear after unlocking the private library.
 
 To import a source's homepage and its same-site navigation sections, replace this example hostname and watch-page path with the source’s values:
 
@@ -201,15 +201,15 @@ Start Molecule with a private-library PIN. Unlock that library, open Settings, a
 
 Molecule remembers the source on the host PC, scans its homepage and supported navigation sections, and checks up to 25 linked pages per pass (change it with `--scan-limit`, 1 to 200). Pages not yet checked go first on the next pass, so large sites fill in over several hourly passes. It reads published VideoObject metadata and saves supported player or direct-media URLs. The worker processes each saved site when due, starting shortly after you add it and repeating an hour after each pass while the server runs. The private Explore grid refreshes about every 30 seconds while visible. Source status shows how many videos were found or refreshed. Removing a source stops future checks; a running pass can finish. A source whose scans keep failing is retried after 1, 2, 4, 8 and 16 hours, then daily, and the status line says when; one successful scan resets this. Already cataloged titles can be removed individually. Playback streams from the provider.
 
-Imported video bubbles display published thumbnail artwork. Rechecking a source updates its artwork. Feed imports accept an optional HTTPS `thumbnailUrl`. The image host can see a request when the bubble appears. Initials appear when artwork is missing or unavailable. Network listeners require TLS. Ten failed private PIN attempts pause unlocking for one minute.
+Imported video tiles display published thumbnail artwork. Rechecking a source updates its artwork. Feed imports accept an optional HTTPS `thumbnailUrl`. The image host can see a request when the tile appears. A colored tile with the title's initials appears when artwork is missing or unavailable. Network listeners require TLS. Ten failed private PIN attempts pause unlocking for one minute.
 
-### Bubble previews
+### Tile previews
 
-On a desktop with a mouse, hover briefly over a video bubble to preview compatible local files or direct preview URLs. Hover playback is muted and lasts up to five seconds. External media hosts receive a request when hover playback starts. Moving the pointer away stops playback. Click or tap a playable bubble to open the player immediately. Use Title details in the player for more options. Reduced-motion mode disables bubble animation and automatic hover playback.
+On a desktop with a mouse, hover briefly over a video tile to preview compatible local files or direct preview URLs; the preview plays muted inside the tile for up to five seconds. External media hosts receive a request when hover playback starts. Moving the pointer away stops it. Click or tap a playable tile to open the player immediately; use Title details in the player for more options. Reduced-motion mode disables the tile animations and automatic hover playback.
 
 In the unlocked private library, open Settings → Automatic video sources to refresh one source or queue all sources. Active scans continue. Select Play in Molecule on a title with a local file, supported direct URL, or published provider embed.
 
-Library and Explore automatically group matching video titles or watch URLs on each refresh. The current filters apply first. Title matching ignores case and repeated whitespace. URL matching ignores fragments and common tracking parameters. A group favors a local file, then a direct video or preview, then an embed. Same-named videos can share a bubble even if their content differs. Source records and media files remain available.
+Library and Explore automatically group matching video titles or watch URLs on each refresh. The current filters apply first. Title matching ignores case and repeated whitespace. URL matching ignores fragments and common tracking parameters. A group favors a local file, then a direct video or preview, then an embed. Same-named videos can share a tile even if their content differs. Source records and media files remain available.
 
 ## Private Video Finder
 
