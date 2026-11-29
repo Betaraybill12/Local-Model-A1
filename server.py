@@ -34,7 +34,7 @@ from urllib.request import HTTPRedirectHandler, HTTPSHandler, Request, build_ope
 from video_pages import is_listing
 
 APP = Path(__file__).resolve().parent
-BUILD = 'Discovery r8'
+BUILD = 'Discovery r10'
 PROVIDERS = {
     'netflix': ('Netflix', 'https://www.netflix.com/'),
     'prime-video': ('Prime Video', 'https://www.primevideo.com/'),
