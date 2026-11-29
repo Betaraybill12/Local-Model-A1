@@ -25,7 +25,7 @@ py server.py
 
 Choose a library password and optionally enter a 4–12 digit PIN to enable the private section. Open http://127.0.0.1:8091 and sign in as `owner` using the library password. Keep the terminal open while using Molecule. macOS and Linux can use `python3 server.py`.
 
-Put files in `media` and private files in `personal-media`. The server creates the folders at startup. Refresh the page to pick up new files. To use existing folders, pass both paths, keeping them separate:
+Put files in `media` and private files in `personal-media`. Video (`.mp4 .m4v .webm .mov .mkv .avi`) and audio (`.mp3 .m4a .aac .ogg .oga .opus .wav .flac`) files are listed; audio plays in the same player. The server creates the folders at startup. Refresh the page to pick up new files. To use existing folders, pass both paths, keeping them separate:
 
 ```powershell
 py server.py --media "D:\Movies and TV" --private-media "D:\Private"
@@ -72,13 +72,19 @@ py server.py
 
 **Search TMDB** looks up movies and shows by title and opens their TMDB Watch page to check availability. Watch availability depends on region and coverage.
 
-Saved links persist in `library.sqlite3`. This is a single-owner server. The PIN gates private lists and playback-link issuance. Private playback links expire after six hours. Don’t share them with other users.
+Open a saved link's details to **edit** its title, provider, address or free flag, or to remove it. Saving an address that is already saved updates that link instead of adding a second copy. Saved links persist in `library.sqlite3`. This is a single-owner server. The PIN gates private lists and playback-link issuance. Private playback links expire after six hours. Don’t share them with other users.
 
 ## Browsing Molecule
 
-Use the glass navigation bar to view everything, files on your PC, or streaming links. Select a circular title to open its preview, then play the file or open the provider. TMDB results can show a poster and synopsis when available. The splash and ambient animation follow your device’s reduced-motion setting.
+Use the glass navigation bar to switch between Library, Explore and Settings. The Library lists your files and every saved link, in the private library too, including links that can only open on a provider's site; Explore is a grid of videos that can play or be opened. Select a circular title to open its preview, then play the file or open the provider. TMDB results can show a poster and synopsis when available. The splash and ambient animation follow your device’s reduced-motion setting.
 
 If upgrading an earlier version, stop the server and extract all files from the update into the existing Molecule folder, including the finder package, then run `py -m pip install -r requirements.txt`. Keep your media folders and `library.sqlite3` there. On upgrade, general saved links and provider shortcuts remain available. Earlier private catalog entries and source lists are archived in the database and excluded from browsing and scanning. The new private library uses the personal-media folder and starts with no configured sources. This version also adds an `added` column and an index to `links` the first time it starts; existing rows are kept.
+
+## Backup and restore
+
+Settings has a **Backup** card with **Export this library**. It downloads a JSON file with that library's saved links (with their titles, provider, addresses, descriptions, durations, thumbnails and embeds), its automatic sources (private library) or service shortcuts (public library). The private library can only be exported while it is unlocked. Local media files stay in their folders and are not part of a backup. The file is plain text: keep a private backup as carefully as the library.
+
+To restore, stop Molecule and run `py server.py --restore molecule-private-backup.json` (add `--database PATH` if your library lives elsewhere). Restoring merges: a link whose address is already saved is updated, nothing is deleted, and running it twice changes nothing. A backup is checked completely before anything is stored, and one with an invalid entry is refused whole.
 
 ## Streaming services and privacy
 
@@ -174,6 +180,20 @@ py server.py --portal-home "https://catalog.example/" --watch-path "/watch/" --i
 ```
 
 The importer reads homepage links and up to twelve navigation links in HTML nav elements. It catalogs matching watch pages with VideoObject metadata. Run it again for other sources to blend their titles into Explore. Sites that generate their navigation in JavaScript may need a dedicated adapter. Where the provider permits embedding, the media option also recognizes a published same-origin HTTPS embedUrl. Choose **Play provider embed** on the video bubble’s detail panel to open that player within Molecule. Browser sandbox rules and provider restrictions may limit playback.
+
+### What you can paste into Add a site
+
+One box covers several kinds of source. Molecule recognises the address and picks the method:
+
+| You paste | What Molecule does |
+| --- | --- |
+| A website | Scans its pages and sitemaps as described above. If it finds no watch pages but the page advertises an RSS/Atom feed (`<link rel="alternate" ...>`), it uses that feed. |
+| An RSS, Atom or Media-RSS feed (an address ending `.rss`, `.atom`, `.xml`, `/feed` or `/rss`), including podcasts | Reads up to 200 items. Video and audio enclosures play in Molecule; items with a YouTube/Vimeo/Dailymotion/Internet Archive link play through the official embed; anything else opens on its own page. |
+| A YouTube channel (`youtube.com/channel/UC...`) or playlist (`youtube.com/playlist?list=...`) | Reads YouTube's own public feed for it (latest videos) and plays them through the official embed. A `youtube.com/@handle` page is handled through the feed that page advertises. |
+| An Internet Archive collection (`archive.org/details/NAME`) or search (`archive.org/search?query=...`) | Uses the Archive's official search API for videos and audio (up to 200, newest first) and plays them in the Archive's own player. An address that is a single item is saved as that item. |
+| `r/NAME` or a Reddit listing | As before. |
+
+All of these go through the same guards as every other scan: public hosts only, `robots.txt`, the half-second (or `Crawl-delay`) spacing, hourly rescans and backoff when a source keeps failing. Molecule does not sign in to these services and does not extract anything they do not offer for embedding or direct playback.
 
 ### Add videos automatically from a site
 

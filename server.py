@@ -23,6 +23,7 @@ import time
 import xml.etree.ElementTree as ET
 from collections import deque
 from datetime import datetime, timezone
+from html import unescape
 from html.parser import HTMLParser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -153,7 +154,11 @@ def vimeo_video(value):
     return None
 
 
-FORMATS = {'.mp4', '.m4v', '.webm', '.mov', '.mkv', '.avi'}
+VIDEO_FORMATS = {'.mp4', '.m4v', '.webm', '.mov', '.mkv', '.avi'}
+AUDIO_FORMATS = {'.mp3', '.m4a', '.aac', '.ogg', '.oga', '.opus', '.wav', '.flac'}
+FORMATS = VIDEO_FORMATS | AUDIO_FORMATS
+# Direct media addresses that the browser player can use (a feed's podcast episode, a page's <video> file).
+PLAYABLE_URL_FORMATS = {'.mp4', '.webm', '.m4v'} | AUDIO_FORMATS
 
 def build_parser():
     parser = argparse.ArgumentParser(description='Run your personal Molecule server')
@@ -161,6 +166,8 @@ def build_parser():
     parser.add_argument('--private-media', type=Path, default=APP / 'personal-media')
     parser.add_argument('--database', type=Path, default=APP / 'library.sqlite3',
                         help='Where saved links and sources are stored (default: library.sqlite3 beside server.py).')
+    parser.add_argument('--restore', type=Path, metavar='BACKUP_JSON',
+                        help='Merge a backup made with Settings > Export into the library and exit.')
     parser.add_argument('--host', default='127.0.0.1')
     parser.add_argument('--port', type=int, default=8091)
     parser.add_argument('--tls-cert', type=Path, help='Trusted HTTPS certificate with a matching hostname')
@@ -271,12 +278,24 @@ def init_database():
         if 'added' not in columns:
             db.execute('ALTER TABLE links ADD COLUMN added REAL')
         db.execute('CREATE INDEX IF NOT EXISTS links_lookup ON links (private_library, provider, url)')
+        db.execute('CREATE INDEX IF NOT EXISTS links_by_url ON links (private_library, url)')
         if legacy:
             previous = {row[1] for row in db.execute('PRAGMA table_info(legacy_links)')}
             shared = [row[1] for row in db.execute('PRAGMA table_info(links)') if row[1] in previous]
             fields = ','.join(shared)
             db.execute(f'INSERT INTO links ({fields},private_library) '
                        f'SELECT {fields},0 FROM legacy_links WHERE adult=0')
+
+
+def link_url_ok(value):
+    """A saved title link: http or https, a host, no embedded credentials, no whitespace or control characters."""
+    if not isinstance(value, str) or len(value) > 2000 or re.search(r'[\s\\\x00-\x1f\x7f]', value):
+        return False
+    try:
+        parsed = urlsplit(value)
+        return parsed.scheme in ('http', 'https') and bool(parsed.hostname) and parsed.username is None
+    except ValueError:
+        return False
 
 
 def public_https_url(value):
@@ -658,7 +677,9 @@ def section_failure(error):
     if isinstance(error, ET.ParseError):
         return 'sitemap XML could not be read'
     if isinstance(error, ValueError):
-        if str(error) in ('Response is not an HTML page.', 'Page exceeds the 4 MiB limit.',
+        if isinstance(error, ScanFailed):
+            return str(error).rstrip('.')
+        if str(error) in ('Response is not an HTML page.', 'Page exceeds the 4 MiB limit.', 'Document exceeds the size limit.',
                           'Host is not publicly routable.', 'Host could not be resolved.',
                           'Blocked by robots.txt.'):
             return str(error).rstrip('.')
@@ -784,6 +805,7 @@ class PageLinks(HTMLParser):
         self.href = None
         self.label = []
         self.next = None
+        self.feeds = []
 
     def handle_starttag(self, tag, attrs):
         values = dict(attrs)
@@ -795,6 +817,11 @@ class PageLinks(HTMLParser):
                 url = urljoin(self.source, following).partition('#')[0]
                 if public_https_url(url) and site_key(url) == site_key(self.source):
                     self.next = url
+        if tag == 'link' and 'alternate' in (values.get('rel') or '').lower().split() and len(self.feeds) < 5 \
+                and (values.get('type') or '').lower() in ('application/rss+xml', 'application/atom+xml') and values.get('href'):
+            advertised = urljoin(self.source, values['href']).partition('#')[0]
+            if public_https_url(advertised) and advertised not in self.feeds:
+                self.feeds.append(advertised)
         if tag == 'a':
             self.href = None
             self.label = []
@@ -847,8 +874,10 @@ def read_listing(url, pages=3):
     return page
 
 
-def map_portal(home, prefix, warnings=None):
+def map_portal(home, prefix, warnings=None, feeds=None):
     page = read_listing(home)
+    if feeds is not None:
+        feeds.extend(page.feeds)
     sections = [(home, 'Home', page)]
     for url, label in list(page.menu.items())[:12]:
         if url == home or (prefix != '/' and urlsplit(url).path.startswith(prefix)):
@@ -956,6 +985,314 @@ def next_discovery_pages(pages, limit, now=None):
     return ordered[:limit]
 
 
+BACKUP_LINK_FIELDS = ('title', 'provider', 'url', 'free', 'preview', 'overview', 'duration', 'embed', 'poster',
+                      'verified_video', 'added')
+MAX_BACKUP_BYTES = 8 * 1024 * 1024
+
+
+def backup_document(private_library):
+    """Everything saved in one library as JSON: links, and the sources (private) or shortcuts (public).
+    Local media files stay where they are and are not part of the backup."""
+    with connect() as db:
+        db.row_factory = sqlite3.Row
+        links = [{name: (bool(row[name]) if name in ('free', 'verified_video') else row[name]) for name in BACKUP_LINK_FIELDS}
+                 for row in db.execute('SELECT * FROM links WHERE private_library=? ORDER BY id', (private_library,))]
+        sources = ([{'url': row['url'], 'prefix': row['prefix']} for row in db.execute('SELECT url,prefix FROM auto_sources ORDER BY id')]
+                   if private_library else [])
+        shortcuts = [] if private_library else [row[0] for row in db.execute('SELECT provider FROM provider_shortcuts ORDER BY provider')]
+    return {'format': 'molecule-backup', 'version': 1, 'library': 'private' if private_library else 'public',
+            'exported_at': datetime.now(timezone.utc).isoformat(timespec='seconds'),
+            'links': links, 'sources': sources, 'shortcuts': shortcuts}
+
+
+def read_backup(path):
+    """Load and validate a backup file. Raises ValueError with a readable message; nothing is stored here."""
+    with Path(path).open('rb') as file:
+        raw = file.read(MAX_BACKUP_BYTES + 1)
+    if len(raw) > MAX_BACKUP_BYTES:
+        raise ValueError('Backup exceeds the 8 MiB limit.')
+    try:
+        document = json.loads(raw)
+    except (ValueError, RecursionError) as error:
+        raise ValueError('The backup is not valid JSON.') from error
+    if (not isinstance(document, dict) or document.get('format') != 'molecule-backup' or document.get('version') != 1
+            or document.get('library') not in ('public', 'private')):
+        raise ValueError('This is not a Molecule backup (format, version 1, library public or private).')
+    links, sources, shortcuts = document.get('links', []), document.get('sources', []), document.get('shortcuts', [])
+    if not all(isinstance(x, list) for x in (links, sources, shortcuts)) or len(links) > 20000 or len(sources) > 200:
+        raise ValueError('The backup lists are malformed or too long.')
+    clean_links = []
+    for number, link in enumerate(links, 1):
+        if not isinstance(link, dict):
+            raise ValueError(f'Link {number} must be an object.')
+        title, provider, url = link.get('title'), link.get('provider'), link.get('url')
+        if (not isinstance(title, str) or not title.strip() or len(title) > 200 or not isinstance(provider, str)
+                or not provider.strip() or len(provider) > 100 or not link_url_ok(url)):
+            raise ValueError(f'Link {number} has an invalid title, provider or address.')
+        media = {name: link.get(name) if public_https_url(link.get(name)) else None for name in ('preview', 'embed', 'poster')}
+        text = {name: value.strip()[:limit] if isinstance(value := link.get(name), str) and value.strip() else None
+                for name, limit in (('overview', 2000), ('duration', 32))}
+        added = link.get('added')
+        clean_links.append((title.strip(), provider.strip(), url, link.get('free') is True, media['preview'], text['overview'],
+                            text['duration'], media['embed'], media['poster'], link.get('verified_video') is True,
+                            float(added) if isinstance(added, (int, float)) and not isinstance(added, bool) else time.time()))
+    clean_sources = []
+    for number, source in enumerate(sources, 1):
+        prefix = source.get('prefix', '/') if isinstance(source, dict) else None
+        if not isinstance(source, dict) or not public_https_url(source.get('url')) or not isinstance(prefix, str) \
+                or not prefix.startswith('/') or len(prefix) > 500:
+            raise ValueError(f'Source {number} has an invalid address or path.')
+        clean_sources.append((source['url'], prefix))
+    unknown = [name for name in shortcuts if name not in PROVIDERS]
+    if unknown:
+        raise ValueError(f'Unknown streaming service in the backup: {unknown[0]!r}.')
+    return document['library'] == 'private', clean_links, clean_sources, list(dict.fromkeys(shortcuts))
+
+
+def restore_backup(private_library, links, sources, shortcuts):
+    """Merge a validated backup into the database: existing links with the same address are updated, nothing is deleted."""
+    added = updated = 0
+    with connect() as db:
+        db.execute('BEGIN IMMEDIATE')
+        for title, provider, url, free, preview, overview, duration, embed, poster, verified, stamp in links:
+            existing = db.execute('SELECT id FROM links WHERE private_library=? AND url=? ORDER BY id LIMIT 1',
+                                  (private_library, url)).fetchone()
+            if existing:
+                db.execute('UPDATE links SET title=?,provider=?,free=?,preview=COALESCE(?,preview),overview=COALESCE(?,overview),'
+                           'duration=COALESCE(?,duration),embed=COALESCE(?,embed),poster=COALESCE(?,poster),'
+                           'verified_video=MAX(verified_video,?) WHERE id=?',
+                           (title, provider, free, preview, overview, duration, embed, poster, verified, existing[0]))
+                updated += 1
+            else:
+                db.execute('INSERT INTO links (title,provider,url,private_library,free,preview,overview,duration,embed,poster,added,'
+                           'verified_video) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)',
+                           (title, provider, url, private_library, free, preview, overview, duration, embed, poster, stamp, verified))
+                added += 1
+        if private_library:
+            db.executemany('INSERT INTO auto_sources(url,prefix) VALUES (?,?) ON CONFLICT(url) DO NOTHING', sources)
+        else:
+            db.executemany('INSERT OR IGNORE INTO provider_shortcuts VALUES (?)', [(name,) for name in shortcuts])
+    return added, updated, len(sources), len(shortcuts)
+
+
+# ------------------------------------------------------------------------ feeds and the Internet Archive
+XML_ACCEPT = 'application/xml,text/xml'      # the value PageRedirect re-checks robots.txt for on every redirect hop
+MEDIA_NS = '{http://search.yahoo.com/mrss/}'
+ATOM_NS = '{http://www.w3.org/2005/Atom}'
+ITUNES_NS = '{http://www.itunes.com/dtds/podcast-1.0.dtd}'
+YOUTUBE_NS = '{http://www.youtube.com/xml/schemas/2015}'
+FEED_PATH = re.compile(r'(?:\.(?:rss|atom)|/(?:feed|rss|atom)(?:\.xml)?|/feeds?/[\w.-]+\.xml|\.xml)/?$', re.I)
+MAX_FEED_ITEMS = 200
+
+
+def read_document(source, accept, limit=2 * 1024 * 1024):
+    """Fetch a non-HTML document (a feed, an API answer) under the same rules as a page: public hosts only,
+    robots.txt, pacing, same-site redirects. Returns (final URL, content type, bytes)."""
+    if not public_https_url(source):
+        raise ValueError('Expected an HTTPS address without embedded credentials.')
+    require_public_host(source)
+    if not robots_allows(source):
+        raise ValueError('Blocked by robots.txt.')
+    polite_pause(source)
+    request = Request(source, headers={'Accept': accept, 'User-Agent': CRAWLER_AGENT})
+    with crawl_opener(PageRedirect()).open(request, timeout=10) as response:
+        raw = response.read(limit + 1)
+        if len(raw) > limit:
+            raise ValueError('Document exceeds the size limit.')
+        return response.geturl(), response.headers.get_content_type(), raw
+
+
+def parse_xml(raw):
+    """Parse feed XML. A document type declaration is refused outright (entity-expansion attacks)."""
+    if b'<!DOCTYPE' in raw.upper().replace(b'\x00', b''):
+        raise ScanFailed('The feed contains a document type declaration, which is not allowed.')
+    try:
+        return ET.fromstring(raw)
+    except ET.ParseError as error:
+        raise ScanFailed('The feed could not be read (it is not valid XML).') from error
+
+
+def plain_text(value, limit):
+    """Feed descriptions are often HTML: drop the tags, decode entities, collapse whitespace."""
+    if not isinstance(value, str):
+        return None
+    text = ' '.join(unescape(re.sub(r'<[^>]*>', ' ', value)).split())
+    return text[:limit] or None
+
+
+def seconds_text(value):
+    """A podcast or media duration ('3725', '1:02:05', '62:05') as h:mm:ss or m:ss, or None."""
+    if not isinstance(value, str) or not value.strip():
+        return None
+    value = value.strip()
+    if re.fullmatch(r'\d{1,2}:\d{2}(?::\d{2})?', value):
+        parts = [int(x) for x in value.split(':')]
+        total = parts[0] * 3600 + parts[1] * 60 + parts[2] if len(parts) == 3 else parts[0] * 60 + parts[1]
+    elif re.fullmatch(r'\d{1,6}(?:\.\d+)?', value):
+        total = int(float(value))
+    else:
+        return None
+    hours, rest = divmod(total, 3600)
+    return (f'{hours}:{rest // 60:02d}:{rest % 60:02d}' if hours else f'{rest // 60}:{rest % 60:02d}') if total > 0 else None
+
+
+def media_address(url, kind=''):
+    """An https media file address the browser player can use, or None."""
+    if not public_https_url(url):
+        return None
+    suffix = Path(urlsplit(url).path).suffix.lower()
+    return url if suffix in PLAYABLE_URL_FORMATS or (kind.startswith(('video/', 'audio/')) and not suffix) else None
+
+
+def feed_item(item, base):
+    """One feed item as a catalog entry (title, provider, url, free, preview, overview, duration, embed, poster), or None."""
+    title = plain_text(item.findtext('title') or item.findtext(f'{ATOM_NS}title') or item.findtext(f'{MEDIA_NS}title'), 200)
+    link = (item.findtext('link') or '').strip()
+    for node in item.findall(f'{ATOM_NS}link'):
+        if node.get('rel') in (None, 'alternate') and node.get('href'):
+            link = node.get('href').strip()
+            break
+    video_id = item.findtext(f'{YOUTUBE_NS}videoId')
+    if video_id and re.fullmatch(r'[\w-]{11}', video_id):
+        link = f'https://www.youtube.com/watch?v={video_id}'
+    groups = [item, *item.findall(f'{MEDIA_NS}group')]
+    candidates = []
+    for node in item.findall('enclosure'):
+        candidates.append((node.get('url') or '', node.get('type') or ''))
+    for group in groups:
+        for node in group.findall(f'{MEDIA_NS}content'):
+            candidates.append((node.get('url') or '', node.get('type') or node.get('medium') or ''))
+    preview = next((found for found in (media_address(url.strip(), kind) for url, kind in candidates) if found), None)
+    poster = None
+    for group in groups:
+        for node in group.findall(f'{MEDIA_NS}thumbnail') + group.findall(f'{ITUNES_NS}image'):
+            candidate = urljoin(base, (node.get('url') or node.get('href') or '').strip())
+            if public_https_url(candidate):
+                poster = candidate
+                break
+    description = plain_text(item.findtext('description') or item.findtext(f'{ATOM_NS}summary')
+                             or item.findtext(f'{ATOM_NS}content') or item.findtext(f'{MEDIA_NS}description')
+                             or next((g.findtext(f'{MEDIA_NS}description') for g in groups[1:] if g.findtext(f'{MEDIA_NS}description')), None), 2000)
+    duration = seconds_text(item.findtext(f'{ITUNES_NS}duration')) or next(
+        (seconds_text(node.get('duration')) for node in item.iter(f'{MEDIA_NS}content') if node.get('duration')), None)
+    address = urljoin(base, link) if link else ''
+    if not public_https_url(address):
+        address = preview or ''
+    if not title or not public_https_url(address):
+        return None
+    embed = official_embed(address)
+    return (title, urlsplit(address).hostname[:100], address, False, preview, description, duration, embed, poster)
+
+
+def feed_entries(root, base):
+    """All usable items of an RSS 2.0, RSS 1.0 or Atom feed (de-duplicated by address, at most MAX_FEED_ITEMS)."""
+    kind = root.tag.rsplit('}', 1)[-1]
+    if kind == 'rss':
+        items = root.findall('./channel/item')
+    elif kind == 'feed':
+        items = root.findall(f'{ATOM_NS}entry')
+    elif kind == 'RDF':
+        items = [node for node in root if node.tag.rsplit('}', 1)[-1] == 'item']
+    else:
+        raise ScanFailed('That address is not an RSS or Atom feed.')
+    entries = {}
+    for item in items:
+        entry = feed_item(item, base) if kind != 'RDF' else feed_item(_strip_namespaces(item), base)
+        if entry:
+            entries.setdefault(entry[2], entry)
+        if len(entries) >= MAX_FEED_ITEMS:
+            break
+    return list(entries.values())
+
+
+def _strip_namespaces(node):
+    """RSS 1.0 puts its elements in the RDF namespace; give them plain names so feed_item can read them."""
+    for element in node.iter():
+        if isinstance(element.tag, str) and element.tag.startswith('{') and not element.tag.startswith(
+                (MEDIA_NS, ATOM_NS, ITUNES_NS, YOUTUBE_NS)):
+            element.tag = element.tag.rsplit('}', 1)[-1]
+    return node
+
+
+def feed_source_url(home):
+    """The feed address when this source is a known kind of feed (a YouTube channel or playlist, or an address
+    that looks like a feed), otherwise None."""
+    parts = urlsplit(home)
+    host = site_key(home)
+    query = parse_qs(parts.query)
+    if host in ('youtube.com', 'm.youtube.com'):
+        playlist = (query.get('list') or [''])[0]
+        channel = re.fullmatch(r'/channel/(UC[\w-]{22})/?', parts.path)
+        if parts.path == '/feeds/videos.xml':
+            return home
+        if parts.path == '/playlist' and re.fullmatch(r'[\w-]{10,64}', playlist):
+            return 'https://www.youtube.com/feeds/videos.xml?playlist_id=' + playlist
+        if channel:
+            return 'https://www.youtube.com/feeds/videos.xml?channel_id=' + channel[1]
+        return None
+    return home if FEED_PATH.search(parts.path) and 'sitemap' not in parts.path.lower() else None
+
+
+def sync_feed(feed_url):
+    final, _, raw = read_document(feed_url, XML_ACCEPT)
+    entries = feed_entries(parse_xml(raw), final)
+    if not entries:
+        raise ScanFailed('The feed has no items with a title and a link.')
+    return f'Feed scan found or refreshed {store_catalog(entries, verified=True)} items.'
+
+
+ARCHIVE_ID = re.compile(r'[A-Za-z0-9][\w.-]{0,99}')
+
+
+def archive_source(home):
+    """('collection', id) or ('search', text) for an archive.org address, otherwise None."""
+    parts = urlsplit(home)
+    if (parts.hostname or '').removeprefix('www.') != 'archive.org':
+        return None
+    segments = [part for part in parts.path.split('/') if part]
+    if len(segments) >= 2 and segments[0] == 'details' and ARCHIVE_ID.fullmatch(segments[1]):
+        return 'collection', segments[1]
+    text = ' '.join(((parse_qs(parts.query).get('query') or [''])[0]).split())[:200]
+    if segments[:1] == ['search'] and text:
+        return 'search', text
+    return None
+
+
+def sync_archive(kind, value):
+    """Videos and audio in an Internet Archive collection (or matching a search) through its official search API.
+    A /details/ address that is a single item rather than a collection is saved as that one item."""
+    def fetch(query):
+        params = [('q', f'{query} AND mediatype:(movies OR audio)')] + [('fl[]', name) for name in (
+            'identifier', 'title', 'description', 'runtime')] + [('rows', str(MAX_FEED_ITEMS)), ('sort[]', 'addeddate desc'),
+                                                                 ('output', 'json')]
+        _, _, raw = read_document('https://archive.org/advancedsearch.php?' + urlencode(params), 'application/json')
+        try:
+            found = json.loads(raw)['response']['docs']
+        except (ValueError, KeyError, TypeError, RecursionError) as error:
+            raise ScanFailed('The Internet Archive returned an unexpected answer.') from error
+        return found if isinstance(found, list) else []
+
+    docs = fetch(f'collection:({value})' if kind == 'collection' else f'({value})')
+    if not docs and kind == 'collection':
+        docs = fetch(f'identifier:({value})')
+    first = lambda field: (field[0] if isinstance(field, list) and field else field)       # noqa: E731
+    entries = {}
+    for doc in docs:
+        if not isinstance(doc, dict):
+            continue
+        ident = doc.get('identifier')
+        title = plain_text(first(doc.get('title')), 200)
+        if not (isinstance(ident, str) and ARCHIVE_ID.fullmatch(ident) and title):
+            continue
+        address = f'https://archive.org/details/{ident}'
+        entries[address] = (title, 'Internet Archive', address, True, None, plain_text(first(doc.get('description')), 2000),
+                            seconds_text(str(first(doc.get('runtime')) or '')), f'https://archive.org/embed/{ident}',
+                            f'https://archive.org/services/img/{ident}')
+    if not entries:
+        raise ScanFailed('The Internet Archive has no playable items for that address.')
+    return f'Internet Archive scan found or refreshed {store_catalog(list(entries.values()), verified=True)} items.'
+
+
 def merge_entries(entries):
     """One entry per (provider, URL). When the same video appears twice in a batch, the later title
     wins but a missing preview, description, duration, embed or thumbnail never erases a known one."""
@@ -1029,6 +1366,18 @@ def run_import():
         parser.exit(1, f'private import failed ({type(error).__name__}). Check the source and format.\n')
     print(f'Imported or updated {count} titles in the private library.')
     raise SystemExit(1 if skipped else 0)
+
+
+def run_restore():
+    """Merge a backup file into the library, then exit."""
+    try:
+        private_library, links, sources, shortcuts = read_backup(args.restore)
+        added, updated, source_count, shortcut_count = restore_backup(private_library, links, sources, shortcuts)
+    except (OSError, ValueError, sqlite3.Error) as error:
+        parser.exit(1, f'restore failed: {error}\n')
+    print(f'Restored the {"private" if private_library else "public"} library: {added} links added, {updated} updated, '
+          f'{source_count} sources and {shortcut_count} service shortcuts merged.')
+    raise SystemExit(0)
 
 
 def check_network_binding():
@@ -1117,6 +1466,12 @@ def sync_source(home, prefix):
             rows, _ = safety.filter_results(batch['results'])
             count = store_catalog(catalog_rows([decorate(row) for row in rows]), verified=True)
             return f'Reddit scan found or refreshed {count} videos.'
+    feed = feed_source_url(home)
+    if feed:
+        return sync_feed(feed)
+    archive = archive_source(home)
+    if archive:
+        return sync_archive(*archive)
     warnings = []
     found = {}
     visited = set()
@@ -1176,7 +1531,16 @@ def sync_source(home, prefix):
                            (listing, offset, source[0], prefix))
         status = f'Video Finder found or refreshed {count} videos across {page_count} listing page(s).'
         return status + (' A later page could not be loaded.' if warnings else '')
-    candidates = map_portal(home, prefix, warnings)
+    feeds = []
+    candidates = map_portal(home, prefix, warnings, feeds)
+    if feeds and not candidates:
+        # The site has no watch pages we can recognise but advertises a feed: use it (same site, or YouTube's own feed).
+        for advertised in feeds:
+            if site_key(advertised) == site_key(home) or site_key(advertised) in ('youtube.com', 'feeds.feedburner.com'):
+                try:
+                    return sync_feed(advertised)
+                except (OSError, ValueError) as error:
+                    warnings.append(f'feed ({section_failure(error)})')
     try:
         for sitemap in robots_sitemaps(home):
             candidates.update(discover_sitemap(sitemap, prefix))
@@ -1570,6 +1934,10 @@ class Handler(BaseHTTPRequestHandler):
                 links = [link for link in links if not is_listing(link['title'], link['url'])]
             return self.reply({'files': sorted(files, key=lambda item: item['title'].casefold()),
                                'links': links, 'sections': sections, 'sources': sources, 'private_library': bool(pin), 'lookup': bool(tmdb_token)})
+        if request.path == '/api/export':
+            name = 'molecule-private-backup.json' if private_library else 'molecule-backup.json'
+            return self.reply(backup_document(private_library), headers=(
+                ('Content-Disposition', f'attachment; filename="{name}"'),))
         if request.path == '/api/lookup':
             return self.lookup(query.get('q', [''])[0].strip())
         if request.path == '/api/oembed':
@@ -1703,19 +2071,37 @@ class Handler(BaseHTTPRequestHandler):
             if any(not isinstance(value, str) for value in fields):
                 return self.reply({'error': 'Title, provider and URL must be text.'}, 400)
             title, provider, url = (value.strip() for value in fields)
-            try:
-                parsed = urlsplit(url)
-                valid = parsed.scheme in ('http', 'https') and bool(parsed.hostname) and parsed.username is None and not re.search(r'[\s\\\x00-\x1f\x7f]', url)
-            except ValueError:
-                valid = False
-            if not title or not provider or not valid:
+            if not title or not provider or not link_url_ok(url) or len(title) > 200 or len(provider) > 100:
                 return self.reply({'error': 'Enter a title, provider and valid HTTP or HTTPS link.'}, 400)
             poster = data.get('poster')
             if not (public_https_url(poster) and (urlsplit(poster).hostname or '').endswith(POSTER_HOSTS)):
                 poster = None
+            free = data.get('free') is True
+            key = data.get('id')
+            if key is not None and (type(key) is not int or not 0 < key < 2**63):
+                return self.reply({'error': 'Invalid link ID.'}, 400)
             with connect() as db:
+                db.execute('BEGIN IMMEDIATE')
+                if key is not None:                                   # edit one saved link
+                    current = db.execute('SELECT url FROM links WHERE id=? AND private_library=?', (key, private_library)).fetchone()
+                    if not current:
+                        return self.reply({'error': 'That link was removed.'}, 404)
+                    # Only a change of address can collide. (Older versions could save one address twice; those copies
+                    # must stay editable.)
+                    if url != current[0] and db.execute('SELECT 1 FROM links WHERE private_library=? AND url=? AND id!=?',
+                                                        (private_library, url, key)).fetchone():
+                        return self.reply({'error': 'Another saved link already uses that address.'}, 409)
+                    db.execute('UPDATE links SET title=?,provider=?,url=?,free=?,poster=COALESCE(?,poster) WHERE id=?',
+                               (title, provider, url, free, poster, key))
+                    return self.reply({'ok': True, 'updated': True})
+                existing = db.execute('SELECT id FROM links WHERE private_library=? AND url=? ORDER BY id LIMIT 1',
+                                      (private_library, url)).fetchone()
+                if existing:                                          # saving the same address again refreshes it
+                    db.execute('UPDATE links SET title=?,provider=?,free=?,poster=COALESCE(?,poster) WHERE id=?',
+                               (title, provider, free, poster, existing[0]))
+                    return self.reply({'ok': True, 'updated': True})
                 db.execute('INSERT INTO links (title,provider,url,private_library,free,added,poster) VALUES (?,?,?,?,?,?,?)',
-                           (title, provider, url, private_library, data.get('free') is True, time.time(), poster))
+                           (title, provider, url, private_library, free, time.time(), poster))
             return self.reply({'ok': True}, 201)
         if self.path == '/api/delete':
             key = data.get('id')
@@ -1889,6 +2275,8 @@ def serve():
 def main(argv=None):
     configure(argv)
     init_database()
+    if args.restore:
+        run_restore()
     if args.import_feed or args.catalog_page or args.discover_sitemap or args.portal_home:
         run_import()
     check_network_binding()

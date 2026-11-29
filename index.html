@@ -367,7 +367,7 @@ select:focus-visible { outline: 2px solid var(--light); outline-offset: 4px; }
 <label>Provider<input name="provider" required maxlength="100" placeholder="e.g. Tubi"></label>
 <label>Title link<input name="url" type="url" required maxlength="2000"></label>
 <label class="check"><input name="free" type="checkbox"> Free to watch</label>
-<div><button class="primary">Save link</button></div>
+<div class="actions"><button class="primary">Save link</button><button type="button" id="cancel-edit" hidden>Cancel</button></div>
 </form></details>
 </div>
 <section id="explore-view" hidden>
@@ -385,7 +385,7 @@ select:focus-visible { outline: 2px solid var(--light); outline-offset: 4px; }
 <div class="settings-grid">
 <section class="settings-card glass" id="finder-card" hidden><h2>Discovery Finder</h2>
 <form id="finder-form"><label>Find videos by<select name="mode"><option value="site">Add a site</option><option value="search">Web search</option></select></label>
-<label id="finder-label">HTTPS website URL</label><input id="finder-value" name="value" aria-labelledby="finder-label" required>
+<label id="finder-label">Website, feed, YouTube channel or playlist, Internet Archive page, or r/subreddit</label><input id="finder-value" name="value" aria-labelledby="finder-label" required placeholder="https://">
 <button class="primary">Add site and start scanning</button></form><p id="finder-status" role="status"></p></section>
 <details class="settings-card glass" id="auto-sources" hidden><summary>Saved sites and automatic scans</summary>
 <p>Save a site that permits cataloging and playback. Molecule checks it now and hourly while the server runs.</p>
@@ -400,6 +400,13 @@ select:focus-visible { outline: 2px solid var(--light); outline-offset: 4px; }
 <p>Save shortcuts to the services you use. Sign in on the provider’s site. Account sync is unavailable.</p>
 <p id="settings-status" role="status"></p>
 <ul class="service-list" id="providers"></ul>
+</section>
+<section class="glass settings-card" aria-labelledby="backup-title">
+<h2 id="backup-title">Backup</h2>
+<p>Save this library's links, sources and service shortcuts to a file. Local media files stay in their folders and are not included. The private library's backup is only available while it is unlocked, and it lists your private titles in plain text: keep the file as carefully as the library itself.</p>
+<div class="actions"><button type="button" id="export-library">Export this library</button></div>
+<p id="backup-status" role="status"></p>
+<p>To restore on this or another PC, stop Molecule and run <code>py server.py --restore molecule-backup.json</code>. Restoring merges: nothing already saved is deleted.</p>
 </section>
 <section class="glass settings-card" aria-labelledby="privacy-title">
 <h2 id="privacy-title">Privacy and security</h2>
@@ -692,7 +699,7 @@ function directVideo(item) {
   if (item.kind !== 'link') return null;
   if (item.preview) return item.preview;
   const url = new URL(item.url);
-  return /^https?:$/.test(url.protocol) && /\.(mp4|webm|m4v)$/i.test(url.pathname) ? item.url : null;
+  return /^https?:$/.test(url.protocol) && /\.(mp4|webm|m4v|mp3|m4a|aac|ogg|oga|opus|wav|flac)$/i.test(url.pathname) ? item.url : null;
 }
 function activateTile(item) {
   endHover();
@@ -812,6 +819,7 @@ function previewTitle(item) {
     }));
   }
   if (item.kind === 'link') {
+    actions.append(control('Edit link', () => editLink(item)));
     actions.append(control('Remove link', async () => {
       if (!confirm('Remove this saved link?')) return;
       await api('/api/delete', {id: item.id, private_library: Boolean(item.private_library)});
@@ -1200,7 +1208,7 @@ let finderRequest = 0;
 const finderForm = get('finder-form');
 finderForm.elements.mode.onchange = () => {
   finderForm.querySelector('button').textContent = finderForm.elements.mode.value === 'site' ? 'Add site and start scanning' : 'Find and save videos';
-  get('finder-label').textContent = finderForm.elements.mode.value === 'site' ? 'HTTPS website URL' : 'Search topic';
+  get('finder-label').textContent = finderForm.elements.mode.value === 'site' ? 'Website, feed, YouTube channel or playlist, Internet Archive page, or r/subreddit' : 'Search topic';
 };
 finderForm.onsubmit = async event => {
   event.preventDefault();
@@ -1261,7 +1269,7 @@ function catalogUrlKey(value) {
 
 function playbackPriority(item) {
   if (item.kind === 'file') return 3;
-  if (item.preview || /\.(mp4|webm|m4v)(?:[?#]|$)/i.test(item.url || '')) return 2;
+  if (item.preview || /\.(mp4|webm|m4v|mp3|m4a|aac|ogg|oga|opus|wav|flac)(?:[?#]|$)/i.test(item.url || '')) return 2;
   return item.embed ? 1 : 0;
 }
 
@@ -1297,7 +1305,7 @@ function uniqueVideos(items) {
 let exploreItems = [], libraryItems = [], libraryKey = '';
 function privateVideo(link) {
   return !private_library || link.verified_video || link.preview || link.embed ||
-    /\.(mp4|webm|m4v)(?:[?#]|$)/i.test(link.url || '');
+    /\.(mp4|webm|m4v|mp3|m4a|aac|ogg|oga|opus|wav|flac)(?:[?#]|$)/i.test(link.url || '');
 }
 const gridPages = new Map();
 function pagedTiles(id, items, filter) {
@@ -1412,7 +1420,7 @@ function render() {
   const favoritesOnly = get('favs').checked && !private_library;
   const matchingFiles = library.files.filter(file => matches(file.title) || matches(file.detail))
     .map(file => ({...file, kind: 'file'})).filter(item => !favoritesOnly || isFavorite(item));
-  const matchingLinks = library.links.filter(link => (view === 'sources' || privateVideo(link)) && matches(link.title) && (!get('free').checked || link.free))
+  const matchingLinks = library.links.filter(link => matches(link.title) && (!get('free').checked || link.free))
     .map(link => ({...link, kind: 'link', detail: link.provider + (link.free ? ' · Free' : '')}))
     .filter(item => !favoritesOnly || isFavorite(item));
   const resumable = term || favoritesOnly ? [] : continueItems(library.files.map(file => ({...file, kind: 'file'})));
@@ -1475,6 +1483,7 @@ function switchLibrary(restricted, result) {
   renderExplore();
   get('heading').textContent = private_library ? 'Private library' : 'Your library';
   get('private').textContent = private_library ? 'Lock private library' : 'Private library';
+  stopEditing();
   get('link-form').reset();
   get('add').open = false;
   get('query').value = '';
@@ -1585,15 +1594,58 @@ get('link-form').elements.url.onchange = async event => {
     pendingPoster = details.thumbnail || null;
   } catch (error) { showError(error); }
 };
+get('export-library').onclick = async () => {
+  const status = get('backup-status');
+  status.textContent = '';
+  try {
+    const data = await api('/api/export?private_library=' + Number(private_library));
+    const link = document.createElement('a');
+    link.href = URL.createObjectURL(new Blob([JSON.stringify(data, null, 2)], {type: 'application/json'}));
+    link.download = private_library ? 'molecule-private-backup.json' : 'molecule-backup.json';
+    document.body.append(link);
+    link.click();
+    link.remove();
+    setTimeout(() => URL.revokeObjectURL(link.href), 10000);
+    status.textContent = 'Exported ' + data.links.length + ' links' + (data.sources.length ? ' and ' + data.sources.length + ' sources' : '') + '.';
+  } catch (error) { status.textContent = error.message; }
+};
+let editingId = null;
+function stopEditing() {
+  editingId = null;
+  get('link-form').querySelector('button.primary').textContent = 'Save link';
+  get('cancel-edit').hidden = true;
+  get('add').querySelector('summary').textContent = 'Add a streaming link';
+}
+function editLink(item) {
+  get('preview').close();
+  setView('all');
+  const form = get('link-form');
+  form.elements.title.value = item.title;
+  form.elements.provider.value = item.provider || '';
+  form.elements.url.value = item.url || '';
+  form.elements.free.checked = Boolean(item.free);
+  pendingPoster = null;
+  editingId = item.id;
+  form.querySelector('button.primary').textContent = 'Save changes';
+  get('cancel-edit').hidden = false;
+  get('add').querySelector('summary').textContent = 'Edit streaming link';
+  get('add').open = true;
+  form.scrollIntoView({block: 'center'});
+  form.elements.title.focus();
+}
+get('cancel-edit').onclick = () => { stopEditing(); get('link-form').reset(); get('add').open = false; };
 get('link-form').onsubmit = async event => {
   event.preventDefault();
   const form = event.currentTarget;
   const fields = new FormData(form);
   try {
-    await api('/api/links', {...Object.fromEntries(fields), free: fields.has('free'), private_library,
-                             poster: pendingPoster});
+    const result = await api('/api/links', {...Object.fromEntries(fields), free: fields.has('free'), private_library,
+                                            poster: pendingPoster, ...(editingId !== null && {id: editingId})});
+    toast(editingId !== null ? 'Link updated.' : result?.updated ? 'That address was already saved, so it was updated.' : 'Link saved.');
+    stopEditing();
     pendingPoster = null;
     form.reset();
+    get('add').open = false;
     await refresh();
   } catch (error) { showError(error); }
 };

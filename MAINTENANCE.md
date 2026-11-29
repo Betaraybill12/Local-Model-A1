@@ -43,3 +43,16 @@ If these are ever merged, the module should take the caller's policy as an expli
 ### Acceptance checks
 
 `py -m pytest` runs everything offline (server end to end, parsers, robots.txt, block-page reporting, provider listing-to-player mapping, the companion's endpoints). `py test_provider_compatibility.py` and `py test_safety.py` in `scraper/` still work on their own.
+
+## Feature completeness pass (build r9)
+
+Found by walking the real UI (headless browser) through the private library, then fixed:
+
+- **Private links that cannot play were invisible.** The private Library filtered links with `privateVideo()`, and the `local`/`sources` views that bypassed it are not reachable from the navigation. A private link to, for example, a streaming-service title could be saved but never seen, opened or removed. The Library now lists every saved link; Explore stays a grid of playable videos.
+- **Saving the same address twice created duplicates** (and the old copies could not be edited, because they conflicted with each other). Saving an existing address now updates it; an edit conflicts only when it changes the address to one another link uses.
+- **Edit a saved link** (`POST /api/links` with an `id`; the preview panel has an Edit link action).
+- **Export and restore** (`GET /api/export`, `--restore`): see the README. Private export needs the PIN. Restore validates the whole file first.
+- **Audio files** are listed and streamed, and feed audio enclosures play.
+- **Sources:** feeds (RSS 2.0, RSS 1.0, Atom, Media RSS, podcasts), YouTube channel and playlist feeds, Internet Archive collections and searches, and feed autodiscovery from pages. They share `read_document()`, which applies the same public-host, robots.txt, pacing and redirect rules as page reads; XML with a document type declaration is refused.
+
+Not covered by an automated browser test: the front-end changes were verified by driving the UI with a headless browser, but the repository has no browser test suite, and the feed, YouTube and Internet Archive scans are tested against fixtures, not the live services.

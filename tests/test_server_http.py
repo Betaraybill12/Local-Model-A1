@@ -1,6 +1,7 @@
 """End-to-end checks of the Molecule HTTP server: sign-in, the private PIN, playback links,
 range requests, subtitles and the saved-link API."""
 import base64
+import json
 import re
 import socket
 import time
@@ -188,7 +189,7 @@ def test_private_links_are_invisible_and_undeletable_from_the_public_side(app):
 def test_poster_urls_are_limited_to_known_image_hosts(app):
     base = {'title': 'T', 'provider': 'Vimeo', 'url': 'https://vimeo.com/123456'}
     app.json('POST', '/api/links', {**base, 'poster': 'https://i.vimeocdn.com/video/1.jpg'})
-    app.json('POST', '/api/links', {**base, 'title': 'U', 'poster': 'https://evil.example/track.gif'})
+    app.json('POST', '/api/links', {**base, 'title': 'U', 'url': 'https://vimeo.com/654321', 'poster': 'https://evil.example/track.gif'})
     posters = {link['title']: link['poster'] for link in app.json('GET', '/api/library')[1]['links']}
     assert posters == {'T': 'https://i.vimeocdn.com/video/1.jpg', 'U': None}
 
@@ -279,3 +280,82 @@ def test_head_responses_really_carry_no_body_on_the_wire(app, media_dirs):
         assert 'Content-Length' in head and body == b'', (path, body[:40])
     head, body = raw_exchange(app.port, f'GET /play/{key} HTTP/1.1\r\nHost: x\r\nAuthorization: Basic {login}\r\n\r\n')
     assert body == b'0123456789'
+
+
+# ------------------------------------------------------------------------ edit and de-duplicate
+def saved(app, private=False):
+    path = '/api/library?private_library=1' if private else '/api/library'
+    return app.json('GET', path, pin=PIN if private else None)[1]['links']
+
+
+def test_saving_the_same_address_again_updates_instead_of_duplicating(app):
+    link = {'title': 'First', 'provider': 'Tubi', 'url': 'https://tubitv.com/movies/1'}
+    assert app.json('POST', '/api/links', link)[0] == 201
+    status, data = app.json('POST', '/api/links', {**link, 'title': 'Renamed', 'free': True})
+    assert (status, data) == (200, {'ok': True, 'updated': True})
+    rows = saved(app)
+    assert [(r['title'], r['free']) for r in rows] == [('Renamed', 1)]
+    # the public and private libraries are separate: the same address can live in both
+    assert app.json('POST', '/api/links', {**link, 'private_library': True}, pin=PIN)[0] == 201
+    assert len(saved(app)) == 1 and len(saved(app, private=True)) == 1
+
+
+def test_editing_a_saved_link(app):
+    app.json('POST', '/api/links', {'title': 'A', 'provider': 'Tubi', 'url': 'https://tubitv.com/a'})
+    app.json('POST', '/api/links', {'title': 'B', 'provider': 'Tubi', 'url': 'https://tubitv.com/b'})
+    first, second = saved(app)
+    edit = {'id': first['id'], 'title': 'A (edited)', 'provider': 'Pluto', 'url': 'https://pluto.tv/a', 'free': True}
+    assert app.json('POST', '/api/links', edit) == (200, {'ok': True, 'updated': True})
+    row = next(r for r in saved(app) if r['id'] == first['id'])
+    assert (row['title'], row['provider'], row['url'], row['free']) == ('A (edited)', 'Pluto', 'https://pluto.tv/a', 1)
+    assert app.json('POST', '/api/links', {**edit, 'url': second['url']})[0] == 409            # would collide with another link
+    assert app.json('POST', '/api/links', {**edit, 'id': 99999})[0] == 404
+    assert app.json('POST', '/api/links', {**edit, 'id': 'x'})[0] == 400
+    assert app.json('POST', '/api/links', {**edit, 'url': 'javascript:alert(1)'})[0] == 400
+    assert app.json('POST', '/api/links', {**edit, 'title': 'x' * 201})[0] == 400
+
+
+def test_a_public_edit_cannot_touch_a_private_link(app):
+    app.json('POST', '/api/links', {'title': 'Hidden', 'provider': 'X', 'url': 'https://x.example/h', 'private_library': True}, pin=PIN)
+    hidden = saved(app, private=True)[0]
+    attempt = {'id': hidden['id'], 'title': 'Hacked', 'provider': 'X', 'url': 'https://x.example/h'}
+    assert app.json('POST', '/api/links', attempt)[0] == 404                                    # wrong library
+    assert app.json('POST', '/api/links', {**attempt, 'private_library': True})[0] == 403       # no PIN
+    assert saved(app, private=True)[0]['title'] == 'Hidden'
+    assert app.json('POST', '/api/links', {**attempt, 'private_library': True, 'title': 'Renamed'}, pin=PIN)[0] == 200
+    assert saved(app, private=True)[0]['title'] == 'Renamed'
+
+
+# ------------------------------------------------------------------------------ export
+def test_export_contains_only_the_requested_library_and_needs_the_pin(app, media_dirs):
+    app.json('POST', '/api/links', {'title': 'Open', 'provider': 'Tubi', 'url': 'https://tubitv.com/o', 'free': True})
+    app.json('POST', '/api/links', {'title': 'Secret', 'provider': 'X', 'url': 'https://x.example/s', 'private_library': True}, pin=PIN)
+    app.json('POST', '/api/settings/providers', {'provider': 'tubi', 'saved': True}, headers=SETTINGS)
+    app.json('POST', '/api/auto-sources', {'url': 'https://catalog.example/', 'prefix': '/watch/', 'private_library': True},
+             pin=PIN, headers=SETTINGS)
+    status, headers, body = app.request('GET', '/api/export')
+    document = json.loads(body)
+    assert status == 200 and 'attachment' in headers['content-disposition'] and 'private' not in headers['content-disposition']
+    assert document['library'] == 'public' and [link['title'] for link in document['links']] == ['Open']
+    assert document['shortcuts'] == ['tubi'] and document['sources'] == [] and b'Secret' not in body
+    assert app.request('GET', '/api/export?private_library=1')[0] == 403
+    assert app.request('GET', '/api/export?private_library=1', pin='0000')[0] == 403
+    status, headers, body = app.request('GET', '/api/export?private_library=1', pin=PIN)
+    document = json.loads(body)
+    assert status == 200 and 'private' in headers['content-disposition'] and document['library'] == 'private'
+    assert [link['title'] for link in document['links']] == ['Secret'] and b'Open' not in body
+    assert document['sources'] == [{'url': 'https://catalog.example/', 'prefix': '/watch/'}] and document['shortcuts'] == []
+    assert app.request('GET', '/api/export', password=None)[0] == 401
+
+
+def test_copies_saved_twice_by_older_versions_stay_editable(app):
+    with server.connect() as db:                                       # two rows with one address, as older versions could create
+        for title in ('Twin A', 'Twin B'):
+            db.execute('INSERT INTO links (title,provider,url,private_library,free,added) VALUES (?,?,?,0,0,0)',
+                       (title, 'Tubi', 'https://tubitv.com/twin'))
+    first, second = saved(app)
+    same_address = {'id': first['id'], 'title': 'Renamed twin', 'provider': 'Tubi', 'url': 'https://tubitv.com/twin'}
+    assert app.json('POST', '/api/links', same_address)[0] == 200                              # not a conflict: the address is unchanged
+    assert sorted(r['title'] for r in saved(app)) == ['Renamed twin', 'Twin B']
+    app.json('POST', '/api/links', {'title': 'Other', 'provider': 'Tubi', 'url': 'https://tubitv.com/other'})
+    assert app.json('POST', '/api/links', {**same_address, 'url': 'https://tubitv.com/other'})[0] == 409   # changing to a used address is
