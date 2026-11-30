@@ -42,7 +42,7 @@ def test_the_glass_is_translucent_and_has_fallbacks():
 
 
 def test_the_player_is_a_floating_window_not_a_modal():
-    assert 'showModal' not in re.sub(r"get\('(preview|unlock|site-check)'\)\.showModal\(\)|dialog\.showModal\(\)", '', SCRIPT)
+    assert 'showModal' not in re.sub(r"get\('(preview|unlock|site-check)'\)\.showModal\(\)|dialog\.showModal\(\)|swipeDialog\.showModal\(\)", '', SCRIPT)
     assert 'playerBox.show()' in SCRIPT
     assert 'position: fixed' in css_rule('#player')
     # a floating player must not count as a modal dialog for the polling and "/" shortcut guards
@@ -53,8 +53,9 @@ def test_the_player_is_a_floating_window_not_a_modal():
 
 def test_every_navigation_item_has_a_view_and_the_search_shortcut_goes_to_the_library():
     views = re.findall(r'<button type="button" data-view="(\w+)"', PAGE)
-    assert views == ['home', 'all', 'explore', 'search', 'settings']
-    handled = {'home': "get('home-view')", 'all': "get('library-view')", 'explore': "get('explore-view')", 'settings': "get('settings-view')"}
+    assert views == ['home', 'all', 'swipe', 'explore', 'search', 'settings']
+    handled = {'home': "get('home-view')", 'all': "get('library-view')", 'explore': "get('explore-view')", 'settings': "get('settings-view')",
+               'swipe': 'openSwipe().catch(showError)'}
     for view, marker in handled.items():
         assert marker in SCRIPT, view
     search = re.search(r"if \(next === 'search'\) \{.*?\n  \}", SCRIPT, re.S)[0]

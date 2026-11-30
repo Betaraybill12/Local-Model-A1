@@ -17,7 +17,6 @@ import shutil
 import socket
 import sqlite3
 import ssl
-import subprocess
 import sys
 import tempfile
 import threading
@@ -31,12 +30,12 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.error import HTTPError
 from urllib.parse import parse_qs, urlencode, urljoin, urlsplit
-from urllib.request import HTTPCookieProcessor, ProxyHandler, HTTPRedirectHandler, HTTPSHandler, Request, build_opener
+from urllib.request import HTTPCookieProcessor, HTTPRedirectHandler, HTTPSHandler, ProxyHandler, Request, build_opener
 
 from video_pages import is_listing
 
 APP = Path(__file__).resolve().parent
-BUILD = 'Discovery r10'
+BUILD = 'Discovery r11'
 PROVIDERS = {
     'netflix': ('Netflix', 'https://www.netflix.com/'),
     'prime-video': ('Prime Video', 'https://www.primevideo.com/'),
@@ -1075,6 +1074,8 @@ def restore_backup(private_library, links, sources, shortcuts):
             db.executemany('INSERT INTO auto_sources(url,prefix) VALUES (?,?) ON CONFLICT(url) DO NOTHING', sources)
         else:
             db.executemany('INSERT OR IGNORE INTO provider_shortcuts VALUES (?)', [(name,) for name in shortcuts])
+    if private_library:
+        unhide_sources(*(link[1] for link in links))       # restoring is deliberate: do not leave the titles hidden
     return added, updated, len(sources), len(shortcuts)
 
 
@@ -1590,6 +1591,22 @@ def sync_source(home, prefix):
     return status
 
 
+def provider_key(value):
+    """A provider or site name as a comparable key: lower case, without 'www.' and without a port, so that
+    'WWW.Example.com', 'example.com' and 'example.com:8443' are the same source."""
+    text = str(value or '').strip().lower().removeprefix('www.')
+    match = re.fullmatch(r'([^:]+):\d{1,5}', text)
+    return match[1] if match else text
+
+
+def unhide_sources(*names):
+    """Forget earlier "remove from Explore" choices for these providers: something was just added on purpose."""
+    keys = {provider_key(name) for name in names if name}
+    if keys:
+        with connect() as db:
+            db.executemany('DELETE FROM removed_explore_sources WHERE name=?', [(key,) for key in keys])
+
+
 def save_source(home, prefix=None):
     if not isinstance(home, str):
         raise ValueError('Enter a website address.')
@@ -1605,7 +1622,7 @@ def save_source(home, prefix=None):
     if prefix is not None and (not isinstance(prefix, str) or len(prefix) > 500 or not prefix.startswith('/')):
         raise ValueError('Enter a watch-page path beginning with /.')
     with connect() as db:
-        db.execute('DELETE FROM removed_explore_sources WHERE name=?', (site_key(home),))
+        db.execute('DELETE FROM removed_explore_sources WHERE name=?', (provider_key(urlsplit(home).netloc),))
         db.execute("INSERT INTO auto_sources(url,prefix) VALUES (?,?) ON CONFLICT(url) DO UPDATE SET "
                    "listing_cursor=CASE WHEN COALESCE(?,prefix)!=prefix THEN NULL ELSE listing_cursor END,"
                    "listing_offset=CASE WHEN COALESCE(?,prefix)!=prefix THEN 0 ELSE listing_offset END,"
@@ -1756,9 +1773,12 @@ class PublicMediaRedirect(HTTPRedirectHandler):
 
 
 def resolve_provider_mp4(watch):
-    from yt_dlp import YoutubeDL
-    from yt_dlp.networking.common import Response
-    from yt_dlp.networking.exceptions import HTTPError as ExtractorHTTPError
+    try:
+        from yt_dlp import YoutubeDL
+        from yt_dlp.networking.common import Response
+        from yt_dlp.networking.exceptions import HTTPError as ExtractorHTTPError
+    except ImportError:
+        raise ValueError('Saving or streaming from this page needs yt-dlp. Run py -m pip install -r requirements.txt, then restart Molecule.') from None
 
     class MediaResolver(YoutubeDL):
         def urlopen(self, request):
@@ -1774,8 +1794,8 @@ def resolve_provider_mp4(watch):
                 raise ExtractorHTTPError(Response(error, error.url, error.headers, error.code)) from error
             return Response(stream, stream.url, stream.headers, stream.status)
 
-    options = {'quiet': True, 'no_warnings': True, 'noplaylist': True, 'cachedir': False,
-               'playlistend': 1, 'format': 'best[ext=mp4][protocol=https]', 'retries': 0}
+    options = {'quiet': True, 'no_warnings': True, 'noplaylist': True, 'cachedir': False, 'socket_timeout': 12,
+               'playlistend': 1, 'format': 'best[ext=mp4][protocol=https]', 'retries': 0, 'extractor_retries': 0}
     try:
         with MediaResolver(options) as resolver:
             opener = crawl_opener(ProxyHandler({}), PublicMediaRedirect(), HTTPCookieProcessor(resolver.cookiejar))
@@ -1796,12 +1816,22 @@ def download_name(url):
     return None
 
 
+DOWNLOAD_CONFIG = APP / 'download-folder.txt'
+
+
 def download_folder():
-    config = APP / 'download-folder.txt'
+    """Where downloaded videos are saved: the absolute path in download-folder.txt, else the private media folder."""
+    config = DOWNLOAD_CONFIG
     if config.is_file():
-        path = Path(config.read_text(encoding='utf-8').strip())
+        # Notepad adds a byte-order mark, and paths are often pasted with quotes: accept both. The first line that is
+        # not blank and not a # comment is the folder.
+        lines = (line.strip() for line in config.read_text(encoding='utf-8-sig').splitlines())
+        text = next((line for line in lines if line and not line.startswith('#')), '').strip('"\'')
+        if not text:
+            raise ValueError('download-folder.txt is empty. Put the full path of the folder in it.')
+        path = Path(text)
         if not path.is_absolute():
-            raise ValueError('Set an absolute path in download-folder.txt.')
+            raise ValueError('Set an absolute path in download-folder.txt, for example D:\\Molecule Quarantine.')
         return path
     return roots[1]
 
@@ -1871,6 +1901,10 @@ def supported_download_url(watch):
         if error.code in (401, 403, 429):
             raise
         return None
+    except ValueError as error:
+        if str(error) in ('Response is not an HTML page.', 'Page exceeds the 4 MiB limit.'):
+            return None                     # not a page that can advertise a download: let the extractor have a go
+        raise                               # robots.txt, private addresses and the like still stop the download
     for link in BeautifulSoup(html, 'html.parser').select('a[href]'):
         address = urljoin(final, link['href'])
         label = link.get_text(' ', strip=True).lower()
@@ -1885,7 +1919,10 @@ def write_mp4(dest, url, headers):
     req = Request(url, headers=headers)
     with crawl_opener(ProxyHandler({}), PublicMediaRedirect()).open(req, timeout=20) as response:
         length = response.headers.get('Content-Length')
-        expected = int(length) if length is not None else None
+        try:
+            expected = int(length) if length is not None else None
+        except ValueError:
+            raise ValueError('The provider sent an invalid file size.') from None
         if response.status != 200 or expected is not None and not 0 < expected <= DOWNLOAD_LIMIT:
             raise ValueError('Expected a complete MP4 file of up to 2 GiB.')
         first = response.read(12)
@@ -1910,6 +1947,18 @@ def write_mp4(dest, url, headers):
                 part.unlink(missing_ok=True)
 
 
+STALE_PART_SECONDS = 24 * 3600
+
+
+def remove_stale_parts(folder):
+    """Delete temporary download files an interrupted download (for example a stopped server) left behind."""
+    cutoff = time.time() - STALE_PART_SECONDS
+    for part in folder.glob('tmp*.part'):
+        with contextlib.suppress(OSError):
+            if part.is_file() and not part.is_symlink() and part.stat().st_mtime < cutoff:
+                part.unlink()
+
+
 def save_mp4(url, poster=None):
     name = download_name(url)
     if not name:
@@ -1917,6 +1966,7 @@ def save_mp4(url, poster=None):
     folder = download_folder()
     if not folder.is_dir():
         raise ValueError('The configured video download folder is unavailable.')
+    remove_stale_parts(folder)
     dest = folder / name
     if dest.is_symlink():
         raise ValueError('Invalid download destination.')
@@ -2203,7 +2253,8 @@ class Handler(BaseHTTPRequestHandler):
                 db.row_factory = sqlite3.Row
                 sources = [dict(row) for row in db.execute('SELECT id,url,status FROM auto_sources ORDER BY id')] if private_library else []
                 sections = [dict(row) for row in db.execute('SELECT * FROM portal_sections')] if private_library else []
-                removed = {row[0] for row in db.execute('SELECT name FROM removed_explore_sources')} if private_library else set()
+                removed = ({provider_key(row[0]) for row in db.execute('SELECT name FROM removed_explore_sources')}
+                           if private_library else set())
                 links = [dict(row) for row in db.execute(
                     'SELECT * FROM links WHERE private_library=? ORDER BY title COLLATE NOCASE', (private_library,))]
             if private_library:
@@ -2219,7 +2270,10 @@ class Handler(BaseHTTPRequestHandler):
                         saved['title'] = link['title']
                         if saved.get('poster'):
                             link['poster'] = saved['poster']
-                links = [link for link in links if (link['provider'] or '').lower().removeprefix('www.') not in removed]
+                # Only catalog entries a scan produced (verified) are hidden. Links you saved or imported by hand keep
+                # showing even when they share the provider's name.
+                links = [link for link in links
+                         if not link['verified_video'] or provider_key(link['provider']) not in removed]
             return self.reply({'files': sorted(files, key=lambda item: item['title'].casefold()),
                                'links': links, 'sections': sections, 'sources': sources, 'private_library': bool(pin), 'lookup': bool(tmdb_token)})
         if request.path == '/api/export':
@@ -2315,11 +2369,11 @@ class Handler(BaseHTTPRequestHandler):
             label = data.get('source')
             if not isinstance(label, str) or not label.strip() or len(label) > 255:
                 return self.reply({'error': 'Invalid source.'}, 400)
-            name = label.strip().lower().removeprefix('www.')
+            name = provider_key(label)
             with connect() as db:
                 db.execute('INSERT OR IGNORE INTO removed_explore_sources VALUES (?)', (name,))
                 ids = [(key,) for key, url in db.execute('SELECT id,url FROM auto_sources')
-                       if site_key(url) == name]
+                       if provider_key(urlsplit(url).netloc) == name]
                 db.executemany('DELETE FROM auto_sources WHERE id=?', ids)
             return self.reply({'ok': True})
         if self.path == '/api/local-video/remove':
@@ -2382,7 +2436,9 @@ class Handler(BaseHTTPRequestHandler):
             if len(value) > 200:
                 return self.reply({'error': 'Use an HTTPS URL or a search topic of up to 200 characters.'}, 400)
             try:
-                count = store_catalog(finder_entries(mode, value), verified=True)
+                entries = finder_entries(mode, value)
+                count = store_catalog(entries, verified=True)
+                unhide_sources(*{entry[1] for entry in entries})
             except ValueError as error:
                 return self.reply({'error': str(error)}, 400)
             return self.reply({'count': count})

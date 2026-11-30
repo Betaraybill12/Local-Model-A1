@@ -31,7 +31,7 @@ Put files in `media` and private files in `personal-media`. Video (`.mp4 .m4v .w
 py server.py --media "D:\Movies and TV" --private-media "D:\Private"
 ```
 
-The browser handles playback. H.264/AAC in MP4 is a good starting point across devices. Files with formats the browser cannot decode can still appear in your library. Molecule has no transcoder.
+The browser handles playback. H.264/AAC in MP4 is a good starting point across devices. Files with formats the browser cannot decode can still appear in your library. Molecule has no transcoder. A page saved on Windows with CRLF line endings works too: the server normalizes them before computing the page's security hash.
 
 Saved links and sources live in `library.sqlite3` beside `server.py`; pass `--database PATH` to keep it elsewhere. To skip the startup prompts, set `MOLECULE_PASSWORD` and `MOLECULE_PIN` in the environment (the older `WATCHROOM_PASSWORD` and `WATCHROOM_PIN` names still work). Press Ctrl+C to stop the server.
 
@@ -51,7 +51,7 @@ Paste a YouTube, Vimeo, Dailymotion or Internet Archive link into **Add a stream
 
 Twitch only plays in a page whose hostname it is told about, so open Molecule at `http://localhost:8091` or at a hostname, rather than a bare IP address, if a Twitch embed stays blank. Live channels start muted.
 
-Only the pages and embeds you save are used. Molecule does not list channels, subreddits or accounts, and it does not extract the underlying video files. Embedded players are sandboxed and cannot reach the Molecule page. Privacy: title lookups go from the server to YouTube or Vimeo, and your browser contacts the service for thumbnails and playback. The embed receives Molecule's address (scheme and host only) as the referrer, which these players need to start. Videos the owner has disabled for embedding will not play; use **Open provider** for those.
+Only the pages and embeds you save are used. In the public library Molecule does not list channels, subreddits or accounts, and it does not extract the underlying video files. (The private library's optional Download and Swipe features do resolve direct files; see [Download, Swipe and local copies](#download-swipe-and-local-copies-private-library).) Embedded players are sandboxed and cannot reach the Molecule page. Privacy: title lookups go from the server to YouTube or Vimeo, and your browser contacts the service for thumbnails and playback. The embed receives Molecule's address (scheme and host only) as the referrer, which these players need to start. Videos the owner has disabled for embedding will not play; use **Open provider** for those.
 
 ## iPhone and TV
 
@@ -85,6 +85,22 @@ If upgrading an earlier version, stop the server and extract all files from the 
 Settings has a **Backup** card with **Export this library**. It downloads a JSON file with that library's saved links (with their titles, provider, addresses, descriptions, durations, thumbnails and embeds), its automatic sources (private library) or service shortcuts (public library). The private library can only be exported while it is unlocked. Local media files stay in their folders and are not part of a backup. The file is plain text: keep a private backup as carefully as the library.
 
 To restore, stop Molecule and run `py server.py --restore molecule-private-backup.json` (add `--database PATH` if your library lives elsewhere). Restoring merges: a link whose address is already saved is updated, nothing is deleted, and running it twice changes nothing. A backup is checked completely before anything is stored, and one with an invalid entry is refused whole.
+
+## Download, Swipe and local copies (private library)
+
+These features belong to the private library. They only act on a title you choose, never on a whole source.
+
+**Download.** A private link tile that can be saved shows **Download** under it. Molecule fetches one MP4 file and keeps it as a local copy: a direct `.mp4` address is fetched as it is; a watch page that advertises an MP4 download link is read (honoring its `robots.txt`) and that link is used; otherwise Molecule asks **yt-dlp** to resolve a direct HTTPS MP4. Only public HTTPS addresses are used, DRM-protected videos are refused, and a file must be a real MP4 of at most 2 GiB, written to a temporary file and renamed only when complete. One download runs at a time, inside the request, so a large file keeps the button on "Downloading…" until it is done. The yt-dlp route does not itself consult `robots.txt`, so use it only for pages you are entitled to save. If yt-dlp is missing, Molecule says so (run `py -m pip install -r requirements.txt`).
+
+The copy appears in the private library under the link's title, plays in Molecule, and the link tile then offers **Play saved copy**. If the link has a thumbnail it is saved next to the video as a `.thumb` file (JPEG, PNG or WebP up to 5 MiB) and used as the poster; you can also put your own `Name.thumb` beside any private video.
+
+**Where copies go.** By default into the private media folder. To use another folder, create `download-folder.txt` beside `server.py` containing the folder's full path, for example `D:\Molecule Quarantine` (a path in quotes, a leading comment line or a Notepad byte-order mark are all fine). Molecule lists from that folder only files it wrote itself (`Molecule-<64 hex>.mp4` and `SheeshFans-<number>.mp4`), so anything else you drop in there is never shown. Interrupted downloads leave a `tmp*.part` file; ones older than a day are removed on the next download.
+
+**Delete local video** permanently deletes a video file and its `.thumb` from disk after a confirmation. It cannot be undone. On a computer with a mouse the button appears when you hover a tile or tab to it; on a touch screen it is always visible. Audio files and anything outside the media folders cannot be deleted this way.
+
+**Swipe** (in the navigation) is a full-screen, scroll-snapping feed of the videos Explore would show with its current filters, in a shuffled order that favors videos that play directly and fit your screen's shape. The visible video plays muted; use its controls to unmute. For saved links Molecule asks the provider's extractor for a direct MP4 and sends your browser to it (at most two at a time), falling back to the embedded player. Esc or **Close** ends it, and locking the private library closes it.
+
+**Explore sources.** In Settings, **Explore Sources** lists every source in the private Explore and lets you **View videos** from one or **Remove source**, which stops that site's automatic scans and hides the titles its scans produced. Titles you saved or imported yourself are never hidden, and saving or scanning the site again brings its titles back. Names are compared without `www.` and without a port.
 
 ## Streaming services and privacy
 
@@ -193,7 +209,7 @@ One box covers several kinds of source. Molecule recognises the address and pick
 | An Internet Archive collection (`archive.org/details/NAME`) or search (`archive.org/search?query=...`) | Uses the Archive's official search API for videos and audio (up to 200, newest first) and plays them in the Archive's own player. An address that is a single item is saved as that item. |
 | `r/NAME` or a Reddit listing | As before. |
 
-All of these go through the same guards as every other scan: public hosts only, `robots.txt`, the half-second (or `Crawl-delay`) spacing, hourly rescans and backoff when a source keeps failing. Molecule does not sign in to these services and does not extract anything they do not offer for embedding or direct playback.
+All of these go through the same guards as every other scan: public hosts only, `robots.txt`, the half-second (or `Crawl-delay`) spacing, hourly rescans and backoff when a source keeps failing. Molecule does not sign in to these services. The feed, YouTube and Internet Archive sources use only official feeds and APIs; the separate, user-started Download and Swipe features are described below.
 
 ### Add videos automatically from a site
 

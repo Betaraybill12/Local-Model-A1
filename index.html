@@ -179,6 +179,11 @@ details form, dialog form { display: grid; gap: .85rem; margin-top: .75rem; max-
 .tiles li { min-width: 0; }
 .tile-actions { margin-top: .4rem; }
 .tile-actions button { width: 100%; min-height: 44px; padding-inline: .4rem; }
+.tile-actions button.danger { min-height: 36px; font-size: .82rem; color: #ffc2c9; border-color: rgb(246 89 104 / .38); background: rgb(246 89 104 / .1); }
+@media (hover: hover) and (pointer: fine) {     /* on a touch screen there is no hover, so it stays visible there */
+  .tile-actions button.danger { opacity: 0; transition: opacity .15s; }
+  li:hover > .tile-actions button.danger, li:focus-within > .tile-actions button.danger { opacity: 1; }
+}
 .tile {
   position: relative; display: block; width: 100%; aspect-ratio: 2 / 3; min-height: 0; padding: 0; overflow: hidden;
   border-radius: var(--radius); border: 1px solid var(--glass-edge); text-align: left; isolation: isolate;
@@ -593,7 +598,7 @@ const get = id => document.getElementById(id);
 let pin = '', private_library = false, library, lookupRequest;
 async function api(path, data, key = pin) {
   const headers = {'X-Library-Pin': key};
-  if (['/api/settings/providers', '/api/auto-sources', '/api/private/finder', '/api/private/download', '/api/private/swipe-stream', '/api/local-video/remove', '/api/explore-source/remove'].includes(path)) headers['X-Molecule-Request'] = 'settings';
+  if (['/api/settings/providers', '/api/auto-sources', '/api/private/finder', '/api/private/download', '/api/local-video/remove', '/api/explore-source/remove'].includes(path)) headers['X-Molecule-Request'] = 'settings';
   if (data) headers['Content-Type'] = 'application/json';
   let response;
   try {
@@ -903,7 +908,7 @@ function addDownloadAction(actions, item) {
 }
 function addRemoveVideoAction(actions, item) {
   if (item?.kind !== 'file' || isAudioFile(item)) return;
-  actions.append(control('Delete local video', async () => {
+  const remove = control('Delete local video', async () => {
     if (!confirm('Permanently delete this video and its thumbnail from disk? This cannot be undone.')) return;
     const restricted = private_library;
     await api('/api/local-video/remove', {id:item.id, private_library:restricted, permanent:true});
@@ -911,7 +916,9 @@ function addRemoveVideoAction(actions, item) {
     get('preview').close();
     await refresh();
     toast('Local video permanently deleted.');
-  }));
+  });
+  remove.classList.add('danger');
+  actions.append(remove);
 }
 function activateTile(item) {
   endHover();
@@ -1098,7 +1105,10 @@ function showFeature(item) {
 }
 
 function setView(next) {
-  if (next === 'swipe') return openSwipe();
+  if (next === 'swipe') {
+    openSwipe().catch(showError);
+    return;
+  }
   if (next === 'search') {                      // Search is a shortcut to the Library's search box
     setView('all');
     get('query').focus();
@@ -1275,7 +1285,7 @@ async function nextInQueue() {
   if (item.kind === 'file') await play(item);
   else activateTile(item);
 }
-function configureEmbed(frame, url) {
+function configureEmbed(frame, url, address = url) {
   const trusted = (xhamsterPlayer(url) === url || phPlayer(url) === url) ? 'allow-scripts allow-presentation allow-same-origin' : EMBED_HOSTS[new URL(url).hostname];
   // These players need their own storage and an origin-only referrer to start. The sandbox
   // still gives them a separate origin, so they cannot reach Molecule's page.
@@ -1283,7 +1293,7 @@ function configureEmbed(frame, url) {
   frame.allowFullscreen = true;
   if (trusted) frame.allow = 'autoplay; encrypted-media; picture-in-picture; fullscreen';
   frame.referrerPolicy = trusted ? 'strict-origin-when-cross-origin' : 'no-referrer';
-  frame.src = url;
+  frame.src = address;
 }
 function openPlayer(url, title, source, embedded = false, item = null, subtitles = []) {
   saveResume();
@@ -1731,7 +1741,7 @@ function renderExplore() {
   const site = get('explore-site');
   const section = get('explore-section');
   const names = new Set(items.map(item => item.source));
-  const canonicalHost = name => name.toLowerCase().replace(/^www\./, '');
+  const canonicalHost = name => name.toLowerCase().replace(/^www\./, '').replace(/^([^:]+):\d{1,5}$/, '$1');
   const hosts = new Set([...names].map(canonicalHost));
   for (const source of sources) {
     const host = new URL(source.url).host;
@@ -1752,12 +1762,14 @@ function renderExplore() {
       setView('explore');
     }));
     if (private_library && name !== 'On this PC') {
-      row.append(control('Remove source', async () => {
-        if (!confirm('Remove ' + name + ' from Explore and stop its automatic scans? Local videos stay on this PC.')) return;
+      const removeSource = control('Remove source', async () => {
+        if (!confirm('Remove ' + name + ' from Explore and stop its automatic scans? Local videos and links you saved yourself stay.')) return;
         await api('/api/explore-source/remove', {source:name, private_library:true});
         await refresh();
         toast('Source removed from Explore.');
-      }));
+      });
+      removeSource.title = 'Hides this source\u2019s scanned titles from Explore and stops its automatic scans. Links you saved yourself are kept.';
+      row.append(removeSource);
     }
     return row;
   }));
@@ -1987,8 +1999,7 @@ async function activateSwipe(index) {
     target.searchParams.set('muted','1');
     swipeFrame = document.createElement('iframe');
     swipeFrame.title = item.title;
-    configureEmbed(swipeFrame, item.embed);
-    swipeFrame.src = target.href;
+    configureEmbed(swipeFrame, item.embed, target.href);
     swipeFrame.allow = 'autoplay; fullscreen; picture-in-picture';
     media.append(swipeFrame);
   }
@@ -2022,6 +2033,7 @@ async function openSwipe() {
   swipeQueue = exploreItems.filter(item => !isAudioFile(item) && (item.swipe_url || directVideo(item) || item.embed));
   if (!swipeQueue.length) return toast('No in-app players match these Explore filters.');
   endHover();
+  if (playerBox.open && !video.paused) video.pause();      // never two videos playing at once
   swipeDialog.showModal();
   const queue = swipeQueue;
   const ratio = () => swipeList.clientWidth / Math.max(1, swipeList.clientHeight);
