@@ -153,6 +153,15 @@ def extract_listing(soup, base_url: str) -> list[dict]:
     return list(items.values())
 
 
+def page_poster(soup, base_url):
+    for tag in soup.select('meta[property="og:image"][content], meta[name="twitter:image"][content], video[poster]'):
+        value = (tag.get('content') or tag.get('poster') or '').strip()
+        image = urljoin(base_url, value)
+        if value and urlparse(image).scheme == 'https':
+            return image
+    return None
+
+
 def extract_videos(html: str, base_url: str) -> list[dict]:
     soup = BeautifulSoup(html, "html.parser")
     host = urlparse(base_url).netloc.removeprefix("www.")
@@ -281,11 +290,93 @@ def infer_video_cards(soup, base_url: str, fetch=fetch_html) -> list[dict]:
                         and len(detail.select("video")) <= 1
                         and len(re.findall(r'"@type"\s*:\s*"VideoObject"', html)) <= 1
                         and has_video_metadata(html)):
+                    card["thumb"] = page_poster(detail, final) or card.get("thumb")
                     card["verified_page"] = True
                     found[url] = card
             except (ValueError, OSError):
                 continue
     return list(found.values())
+
+
+SHEESHFANS_HOSTS = {"sheeshfans.com", "www.sheeshfans.com"}
+SHEESHFANS_WATCH = re.compile(r"/video/(\d+)(?:/[^/]+)?/?")
+
+
+def is_sheeshfans(url: str) -> bool:
+    return urlparse(url).hostname in SHEESHFANS_HOSTS
+
+
+def sheeshfans_cards(soup, url: str, fetch) -> list[dict]:
+    def card(detail, watch_url):
+        def meta(*names):
+            for name in names:
+                tag = detail.find("meta", attrs={"property": name}) or detail.find("meta", attrs={"name": name})
+                if tag and tag.get("content"):
+                    return tag["content"].strip()
+            return ""
+
+        heading = detail.find("h1")
+        title = meta("og:title") or (heading.get_text(" ", strip=True) if heading else "")
+        share = any(button.get_text(" ", strip=True) == "Share" for button in detail.find_all("button"))
+        if not title or not (meta("og:type").startswith("video") or detail.find("video") or share):
+            return None
+        thumb = meta("og:image", "twitter:image")
+        duration = meta("video:duration", "og:video:duration")
+        return {
+            "title": title, "url": watch_url, "source": "sheeshfans.com",
+            "thumb": urljoin(watch_url, thumb) if thumb else None,
+            "description": meta("og:description", "description"),
+            "duration": format_duration(int(duration)) if duration.isdecimal() and len(duration) <= 8 else "",
+            "published": "", "verified_page": True,
+        }
+
+    if SHEESHFANS_WATCH.fullmatch(urlparse(url).path):
+        result = card(soup, url)
+        return [result] if result else []
+
+    candidates = {}
+    for anchor in soup.select("a[href]"):
+        target = urlparse(urljoin(url, anchor["href"]))
+        match = SHEESHFANS_WATCH.fullmatch(target.path)
+        if target.scheme == "https" and target.netloc in SHEESHFANS_HOSTS and match:
+            candidates.setdefault(match[1], target._replace(query="", fragment="").geturl())
+        if len(candidates) == 12:
+            break
+
+    results = []
+    for video_id, target in candidates.items():
+        try:
+            html, final = fetch(target)
+        except (ValueError, OSError):
+            continue
+        match = SHEESHFANS_WATCH.fullmatch(urlparse(final).path)
+        if is_sheeshfans(final) and match and match[1] == video_id:
+            result = card(BeautifulSoup(html, "html.parser"), final)
+            if result:
+                results.append(result)
+    return results
+
+
+def listing_cards(soup, base):
+    host = urlparse(base).netloc.lower().removeprefix('www.')
+    pattern = {'xnxx.com': r'/video-[^/]+(?:/[^/]*)?/?', 'fapello.com': r'/[^/]+/[0-9]+/'}.get(host)
+    if not pattern or (host == 'fapello.com' and not urlparse(base).path.startswith(('/videos/', '/video/'))):
+        return []
+    cards = {}
+    for anchor in soup.select('a[href]'):
+        target = urlparse(urljoin(base, anchor['href']))
+        if target.scheme != 'https' or target.netloc.lower().removeprefix('www.') != host or not re.fullmatch(pattern, target.path):
+            continue
+        url = target._replace(query='', fragment='').geturl()
+        image = anchor.find('img')
+        title = anchor.get('title') or (image.get('alt') if image else '') or anchor.get_text(' ', strip=True)
+        thumb = (image.get('data-src') or image.get('data-original') or image.get('src')) if image else None
+        card = cards.setdefault(url, {'url': url, 'source': host, 'verified_page': True})
+        if title and not card.get('title'):
+            card['title'] = title
+        if thumb and not thumb.startswith('data:'):
+            card['thumb'] = urljoin(base, thumb)
+    return [card for card in cards.values() if card.get('title') or card.get('thumb')]
 
 
 def scrape_site(url: str, fetch=fetch_html) -> dict:
@@ -299,7 +390,8 @@ def scrape_site(url: str, fetch=fetch_html) -> dict:
             next_url = target
             break
     return {"page_title": title or urlparse(final).netloc, "next": next_url, "final": final,
-            "results": extract_videos(html, final) or infer_video_cards(soup, final, fetch)}
+            "results": (sheeshfans_cards(soup, final, fetch) if is_sheeshfans(url) and is_sheeshfans(final)
+                        else listing_cards(soup, final) or extract_videos(html, final) or infer_video_cards(soup, final, fetch))}
 
 
 

@@ -17,7 +17,9 @@ import shutil
 import socket
 import sqlite3
 import ssl
+import subprocess
 import sys
+import tempfile
 import threading
 import time
 import xml.etree.ElementTree as ET
@@ -29,7 +31,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.error import HTTPError
 from urllib.parse import parse_qs, urlencode, urljoin, urlsplit
-from urllib.request import HTTPRedirectHandler, HTTPSHandler, Request, build_opener
+from urllib.request import HTTPCookieProcessor, ProxyHandler, HTTPRedirectHandler, HTTPSHandler, Request, build_opener
 
 from video_pages import is_listing
 
@@ -252,6 +254,7 @@ def connect():
 def init_database():
     """Create or upgrade the library tables. Existing rows are kept."""
     with connect() as db:
+        db.execute('CREATE TABLE IF NOT EXISTS removed_explore_sources (name TEXT PRIMARY KEY)')
         db.execute('CREATE TABLE IF NOT EXISTS provider_shortcuts (provider TEXT PRIMARY KEY)')
         db.execute('BEGIN IMMEDIATE')
         legacy = 'adult' in {row[1] for row in db.execute('PRAGMA table_info(links)')}
@@ -1482,6 +1485,8 @@ def sync_source(home, prefix):
                             (home, prefix)).fetchone()
     listing = source[1] if source and source[1] and site_key(source[1]) == site_key(home) else home
     offset = source[2] if source and listing == source[1] else 0
+    if listing == home and urlsplit(home).path == '/' and site_key(home) in ('xnxx.com', 'fapello.com'):
+        listing = urljoin(home, {'xnxx.com': '/best', 'fapello.com': '/videos/'}.get(site_key(home), '/'))
 
     def fetch_listing(address):
         nonlocal requested
@@ -1523,7 +1528,7 @@ def sync_source(home, prefix):
                 db.execute('UPDATE auto_sources SET listing_cursor=NULL,listing_offset=0 WHERE id=?', (source[0],))
         warnings.append(f'Video Finder ({section_failure(error)})')
     finder_rows = list(found.values())
-    if finder_rows and (prefix == '/' or len(finder_rows) == 200 or requested >= args.scan_limit):
+    if finder_rows and (site_key(home) == 'sheeshfans.com' or prefix == '/' or len(finder_rows) == 200 or requested >= args.scan_limit):
         count = store_catalog(finder_rows, verified=True)
         if source:
             with connect() as db:
@@ -1531,6 +1536,11 @@ def sync_source(home, prefix):
                            (listing, offset, source[0], prefix))
         status = f'Video Finder found or refreshed {count} videos across {page_count} listing page(s).'
         return status + (' A later page could not be loaded.' if warnings else '')
+    if site_key(home) == 'sheeshfans.com':
+        if warnings:
+            raise ScanFailed('SheeshFans scan could not finish: ' + '; '.join(warnings))
+        return (f'SheeshFans checked {requested} page request(s). No matching video cards found. '
+                'Use a video or listing URL and check the watch-page path filter.')
     feeds = []
     candidates = map_portal(home, prefix, warnings, feeds)
     if feeds and not candidates:
@@ -1595,6 +1605,7 @@ def save_source(home, prefix=None):
     if prefix is not None and (not isinstance(prefix, str) or len(prefix) > 500 or not prefix.startswith('/')):
         raise ValueError('Enter a watch-page path beginning with /.')
     with connect() as db:
+        db.execute('DELETE FROM removed_explore_sources WHERE name=?', (site_key(home),))
         db.execute("INSERT INTO auto_sources(url,prefix) VALUES (?,?) ON CONFLICT(url) DO UPDATE SET "
                    "listing_cursor=CASE WHEN COALESCE(?,prefix)!=prefix THEN NULL ELSE listing_cursor END,"
                    "listing_offset=CASE WHEN COALESCE(?,prefix)!=prefix THEN 0 ELSE listing_offset END,"
@@ -1704,6 +1715,243 @@ def media_id(private_library, name):
     return hashlib.sha256(value).hexdigest()
 
 
+DOWNLOAD_LIMIT = 2 * 1024**3
+download_lock = threading.Lock()
+swipe_resolvers = threading.BoundedSemaphore(2)
+
+
+def sheeshfans_video_id(url):
+    if not public_https_url(url) or site_key(url) != 'sheeshfans.com':
+        return None
+    match = re.fullmatch(r'/video/([0-9]{1,16})(?:/[a-zA-Z0-9_-]+)?/?', urlsplit(url).path)
+    return match[1] if match else None
+
+
+def supported_sheeshfans_mp4(watch):
+    from bs4 import BeautifulSoup
+
+    try:
+        final, html = read_page(watch)
+    except (OSError, ValueError):
+        return None
+    if sheeshfans_video_id(final) != sheeshfans_video_id(watch):
+        return None
+    for link in BeautifulSoup(html, 'html.parser').select('.btn-holder .hidden-box a[href]'):
+        if not link.get_text(' ', strip=True).lower().startswith('mp4'):
+            continue
+        media = urljoin(final, link['href'])
+        if public_https_url(media) and site_key(media) == 'sheeshfans.com':
+            path = urlsplit(media).path.lower()
+            if path.startswith('/get_file/') or path.endswith('.mp4'):
+                return media
+    return None
+
+
+class PublicMediaRedirect(HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        if not public_https_url(newurl):
+            raise ValueError('Media requests require a public HTTPS address.')
+        require_public_host(newurl)
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+def resolve_provider_mp4(watch):
+    from yt_dlp import YoutubeDL
+    from yt_dlp.networking.common import Response
+    from yt_dlp.networking.exceptions import HTTPError as ExtractorHTTPError
+
+    class MediaResolver(YoutubeDL):
+        def urlopen(self, request):
+            if not public_https_url(request.url):
+                raise ValueError('Media requests require a public HTTPS address.')
+            require_public_host(request.url)
+            headers = dict(request.headers)
+            headers['Accept-Encoding'] = 'identity'
+            req = Request(request.url, data=request.data, headers=headers, method=request.method)
+            try:
+                stream = opener.open(req, timeout=12)
+            except HTTPError as error:
+                raise ExtractorHTTPError(Response(error, error.url, error.headers, error.code)) from error
+            return Response(stream, stream.url, stream.headers, stream.status)
+
+    options = {'quiet': True, 'no_warnings': True, 'noplaylist': True, 'cachedir': False,
+               'playlistend': 1, 'format': 'best[ext=mp4][protocol=https]', 'retries': 0}
+    try:
+        with MediaResolver(options) as resolver:
+            opener = crawl_opener(ProxyHandler({}), PublicMediaRedirect(), HTTPCookieProcessor(resolver.cookiejar))
+            info = resolver.extract_info(watch, download=False)
+    except Exception as error:
+        raise ValueError('yt-dlp could not resolve a downloadable HTTPS MP4 for this video.') from error
+    if not info or info.get('has_drm') or info.get('ext') != 'mp4' or not public_https_url(info.get('url')):
+        raise ValueError('This provider did not return a downloadable HTTPS MP4.')
+    headers = info.get('http_headers') or {}
+    return info['url'], {key: headers[key] for key in ('User-Agent', 'Referer') if headers.get(key)}
+
+
+def download_name(url):
+    if video_id := sheeshfans_video_id(url):
+        return f'SheeshFans-{video_id}.mp4'
+    if public_https_url(url):
+        return 'Molecule-' + hashlib.sha256(url.encode()).hexdigest() + '.mp4'
+    return None
+
+
+def download_folder():
+    config = APP / 'download-folder.txt'
+    if config.is_file():
+        path = Path(config.read_text(encoding='utf-8').strip())
+        if not path.is_absolute():
+            raise ValueError('Set an absolute path in download-folder.txt.')
+        return path
+    return roots[1]
+
+POSTER_LIMIT = 5 * 1024 * 1024
+
+
+def poster_type(data):
+    if data.startswith(b'\xff\xd8\xff'):
+        return 'image/jpeg'
+    if data.startswith(b'\x89PNG\r\n\x1a\n'):
+        return 'image/png'
+    if data[:4] == b'RIFF' and data[8:12] == b'WEBP':
+        return 'image/webp'
+    return None
+
+
+def local_poster(path):
+    sidecar = path.with_suffix('.thumb')
+    if sidecar.is_symlink() or not sidecar.is_file():
+        return None
+    try:
+        with sidecar.open('rb') as file:
+            data = file.read(POSTER_LIMIT + 1)
+    except OSError:
+        return None
+    kind = poster_type(data)
+    return (data, kind) if kind and len(data) <= POSTER_LIMIT else None
+
+
+def save_download_poster(video, url):
+    target = video.with_suffix('.thumb')
+    if target.is_symlink():
+        return False
+    if local_poster(video):
+        return True
+    if not public_https_url(url):
+        return False
+    part = None
+    try:
+        require_public_host(url)
+        request = Request(url, headers={'Accept': 'image/jpeg,image/png,image/webp',
+                                        'User-Agent': CRAWLER_AGENT})
+        with crawl_opener(PageRedirect()).open(request, timeout=10) as response:
+            data = response.read(POSTER_LIMIT + 1)
+        if len(data) > POSTER_LIMIT or not poster_type(data):
+            return False
+        with tempfile.NamedTemporaryFile(dir=video.parent, suffix='.part', delete=False) as output:
+            part = Path(output.name)
+            output.write(data)
+        part.replace(target)
+        return True
+    except (ValueError, OSError, http.client.HTTPException):
+        return False
+    finally:
+        if part:
+            with contextlib.suppress(OSError):
+                part.unlink(missing_ok=True)
+
+
+def supported_download_url(watch):
+    if sheeshfans_video_id(watch):
+        return supported_sheeshfans_mp4(watch)
+    from bs4 import BeautifulSoup
+    try:
+        final, html = read_page(watch)
+    except HTTPError as error:
+        if error.code in (401, 403, 429):
+            raise
+        return None
+    for link in BeautifulSoup(html, 'html.parser').select('a[href]'):
+        address = urljoin(final, link['href'])
+        label = link.get_text(' ', strip=True).lower()
+        advertised = link.has_attr('download') or 'download' in label or label.startswith('mp4')
+        if advertised and public_https_url(address) and urlsplit(address).path.lower().endswith('.mp4'):
+            return address
+    return None
+
+
+def write_mp4(dest, url, headers):
+    require_public_host(url)
+    req = Request(url, headers=headers)
+    with crawl_opener(ProxyHandler({}), PublicMediaRedirect()).open(req, timeout=20) as response:
+        length = response.headers.get('Content-Length')
+        expected = int(length) if length is not None else None
+        if response.status != 200 or expected is not None and not 0 < expected <= DOWNLOAD_LIMIT:
+            raise ValueError('Expected a complete MP4 file of up to 2 GiB.')
+        first = response.read(12)
+        if first[4:8] != b'ftyp' or len(first) != 12:
+            raise ValueError('The provider did not return an MP4 file.')
+        part = None
+        try:
+            with tempfile.NamedTemporaryFile(dir=dest.parent, suffix='.part', delete=False) as output:
+                part = Path(output.name)
+                output.write(first)
+                total = len(first)
+                while chunk := response.read(256 * 1024):
+                    total += len(chunk)
+                    if total > DOWNLOAD_LIMIT:
+                        raise ValueError('The file exceeds the 2 GiB download limit.')
+                    output.write(chunk)
+                if expected is not None and total != expected:
+                    raise ValueError('Incomplete download. Try again.')
+            part.replace(dest)
+        finally:
+            if part:
+                part.unlink(missing_ok=True)
+
+
+def save_mp4(url, poster=None):
+    name = download_name(url)
+    if not name:
+        raise ValueError('Select a saved HTTPS video link.')
+    folder = download_folder()
+    if not folder.is_dir():
+        raise ValueError('The configured video download folder is unavailable.')
+    dest = folder / name
+    if dest.is_symlink():
+        raise ValueError('Invalid download destination.')
+    if not dest.is_file():
+        headers = {'Accept': 'video/mp4', 'User-Agent': CRAWLER_AGENT}
+        if urlsplit(url).path.lower().endswith('.mp4'):
+            write_mp4(dest, url, headers)
+        else:
+            supported = supported_download_url(url)
+            if supported:
+                try:
+                    write_mp4(dest, supported, headers | {'Referer': url})
+                except (HTTPError, ValueError, http.client.HTTPException):
+                    pass
+            if not dest.is_file():
+                media, extra_headers = resolve_provider_mp4(url)
+                write_mp4(dest, media, headers | extra_headers)
+    save_download_poster(dest, poster)
+    with media_lock:
+        media_cache.pop(True, None)
+    return media_id(True, name)
+
+
+MEDIA_TRASH = '.molecule-trash'
+
+
+def delete_local_video(path):
+    if path.is_symlink() or not path.is_file():
+        raise FileNotFoundError(path)
+    sidecar = path.with_suffix('.thumb')
+    if not sidecar.is_symlink():
+        sidecar.unlink(missing_ok=True)
+    path.unlink()
+
+
 def scan(private_library):
     root = roots[private_library]
     for path in root.rglob('*'):
@@ -1711,9 +1959,26 @@ def scan(private_library):
             continue
         if not path.resolve().is_relative_to(root):
             continue
-        name = path.relative_to(root).as_posix()
+        relative = path.relative_to(root)
+        if MEDIA_TRASH in relative.parts:
+            continue
+        name = relative.as_posix()
         yield media_id(private_library, name), path, name
+    if private_library:
+        yield from scan_downloads()
 
+
+def scan_downloads():
+    try:
+        folder = download_folder()
+        if folder == roots[1] or not folder.is_dir():
+            return
+        for path in folder.glob('*.mp4'):
+            if (re.fullmatch(r'(?:Molecule-[a-f0-9]{64}|SheeshFans-[0-9]{1,16})\.mp4', path.name)
+                    and not path.is_symlink() and path.is_file()):
+                yield media_id(True, path.name), path, path.name
+    except (OSError, ValueError):
+        return
 
 SUBTITLE_TYPES = {'.vtt', '.srt'}
 
@@ -1780,7 +2045,8 @@ def page_document():
     stat = path.stat()
     stamp = (stat.st_mtime_ns, stat.st_size)
     if page_cache.get('stamp') != stamp:
-        body = path.read_bytes()
+        # HTML parsers normalize newlines before checking inline CSP hashes.
+        body = path.read_bytes().replace(b'\r\n', b'\n').replace(b'\r', b'\n')
         text = body.decode('utf-8', errors='replace')
 
         def digests(tag):
@@ -1922,16 +2188,38 @@ class Handler(BaseHTTPRequestHandler):
                     added = path.stat().st_mtime
                 except OSError:
                     continue
-                files.append({'title': re.sub(r'[._]+', ' ', path.stem).strip() or path.stem,
-                              'detail': name, 'id': key, 'added': added})
+                item = {'title': re.sub(r'[._]+', ' ', path.stem).strip() or path.stem,
+                        'detail': name, 'id': key, 'added': added}
+                expiry = str((int(time.time()) // 3600 + 6) * 3600)
+                item['swipe_url'] = '/play/' + key
+                if private_library:
+                    item['swipe_url'] += f'?ticket={expiry}.{self.ticket(key, expiry)}'
+                sidecar = path.with_suffix('.thumb')
+                if private_library and not sidecar.is_symlink() and sidecar.is_file():
+                    expiry = str((int(time.time()) // 3600 + 6) * 3600)
+                    item['poster'] = f'/posters/{key}?ticket={expiry}.{self.ticket("poster:" + key, expiry)}'
+                files.append(item)
             with connect() as db:
                 db.row_factory = sqlite3.Row
                 sources = [dict(row) for row in db.execute('SELECT id,url,status FROM auto_sources ORDER BY id')] if private_library else []
                 sections = [dict(row) for row in db.execute('SELECT * FROM portal_sections')] if private_library else []
+                removed = {row[0] for row in db.execute('SELECT name FROM removed_explore_sources')} if private_library else set()
                 links = [dict(row) for row in db.execute(
                     'SELECT * FROM links WHERE private_library=? ORDER BY title COLLATE NOCASE', (private_library,))]
             if private_library:
                 links = [link for link in links if not is_listing(link['title'], link['url'])]
+                saved_files = {item['detail']: item for item in files}
+                expiry = str((int(time.time()) // 3600 + 6) * 3600)
+                for link in links:
+                    key = str(link['id'])
+                    link['swipe_url'] = f'/swipe-media/{key}?ticket={expiry}.{self.ticket("swipe:" + key, expiry)}'
+                    if saved := saved_files.get(download_name(link['url'])):
+                        link['local_id'] = saved['id']
+                        link['swipe_url'] = saved['swipe_url']
+                        saved['title'] = link['title']
+                        if saved.get('poster'):
+                            link['poster'] = saved['poster']
+                links = [link for link in links if (link['provider'] or '').lower().removeprefix('www.') not in removed]
             return self.reply({'files': sorted(files, key=lambda item: item['title'].casefold()),
                                'links': links, 'sections': sections, 'sources': sources, 'private_library': bool(pin), 'lookup': bool(tmdb_token)})
         if request.path == '/api/export':
@@ -1942,6 +2230,24 @@ class Handler(BaseHTTPRequestHandler):
             return self.lookup(query.get('q', [''])[0].strip())
         if request.path == '/api/oembed':
             return self.oembed(query.get('url', [''])[0].strip())
+        if match := re.fullmatch(r'/swipe-media/([1-9][0-9]{0,18})', request.path):
+            key = match[1]
+            if not self.valid_ticket(query.get('ticket', [''])[0], 'swipe:' + key):
+                return self.reply({'error': 'Video unavailable.'}, 403)
+            with connect() as db:
+                row = db.execute('SELECT url FROM links WHERE id=? AND private_library=1', (key,)).fetchone()
+            if not row or not public_https_url(row[0]):
+                return self.reply({'error': 'Video unavailable.'}, 404)
+            if not swipe_resolvers.acquire(blocking=False):
+                return self.reply({'error': 'Another video is loading.'}, 429)
+            try:
+                media, _ = resolve_provider_mp4(row[0])
+                require_public_host(media)
+                return self.reply(b'', 307, headers=(('Location', media),))
+            except (ValueError, OSError, ImportError):
+                return self.reply({'error': 'No direct MP4 available for this video.'}, 422)
+            finally:
+                swipe_resolvers.release()
         if request.path.startswith('/play/'):
             key = request.path.removeprefix('/play/')
             if not re.fullmatch(r'[a-f0-9]{64}', key):
@@ -1952,6 +2258,13 @@ class Handler(BaseHTTPRequestHandler):
                 found = media_index(restricted).get(key) or media_index(restricted, max_age=2).get(key)
                 if found:
                     return self.stream(found[0])
+        if match := re.fullmatch(r'/posters/([a-f0-9]{64})', request.path):
+            key = match[1]
+            if self.valid_ticket(query.get('ticket', [''])[0], 'poster:' + key):
+                media = media_index(True).get(key)
+                if media and (poster := local_poster(media[0])):
+                    return self.reply(poster[0], kind=poster[1])
+            return self.reply({'error': 'Thumbnail unavailable.'}, 404)
         if request.path.startswith('/subs/'):
             match = re.fullmatch(r'/subs/([a-f0-9]{64})/(\d{1,2})', request.path)
             if match:
@@ -1996,6 +2309,63 @@ class Handler(BaseHTTPRequestHandler):
         private_library = data.get('private_library') is True
         if private_library and not self.private_library_allowed():
             return self.reply({'error': 'Enter your private PIN. After repeated attempts, wait one minute.'}, 403)
+        if self.path == '/api/explore-source/remove':
+            if not private_library or self.headers.get('X-Molecule-Request') != 'settings':
+                return self.reply({'error': 'Unlock the private library to remove a source.'}, 403)
+            label = data.get('source')
+            if not isinstance(label, str) or not label.strip() or len(label) > 255:
+                return self.reply({'error': 'Invalid source.'}, 400)
+            name = label.strip().lower().removeprefix('www.')
+            with connect() as db:
+                db.execute('INSERT OR IGNORE INTO removed_explore_sources VALUES (?)', (name,))
+                ids = [(key,) for key, url in db.execute('SELECT id,url FROM auto_sources')
+                       if site_key(url) == name]
+                db.executemany('DELETE FROM auto_sources WHERE id=?', ids)
+            return self.reply({'ok': True})
+        if self.path == '/api/local-video/remove':
+            if data.get('permanent') is not True:
+                return self.reply({'error': 'Reload Molecule to confirm permanent deletion.'}, 409)
+            if self.headers.get('X-Molecule-Request') != 'settings':
+                return self.reply({'error': 'Open Molecule to remove a local video.'}, 403)
+            key = data.get('id')
+            if not isinstance(key, str) or not re.fullmatch(r'[a-f0-9]{64}', key):
+                return self.reply({'error': 'Invalid video ID.'}, 400)
+            if not download_lock.acquire(blocking=False):
+                return self.reply({'error': 'Wait for the current download or removal to finish.'}, 409)
+            try:
+                found = media_index(private_library).get(key)
+                if not found or found[0].suffix.lower() in AUDIO_FORMATS:
+                    return self.reply({'error': 'Local video no longer available.'}, 404)
+                delete_local_video(found[0])
+                with media_lock:
+                    media_cache.pop(private_library, None)
+                return self.reply({'ok': True})
+            except FileNotFoundError:
+                return self.reply({'error': 'Local video no longer available.'}, 404)
+            except (OSError, ValueError):
+                return self.reply({'error': 'Could not delete this video. Close any player using it and try again.'}, 409)
+            finally:
+                download_lock.release()
+        if self.path == '/api/private/download':
+            if not private_library or self.headers.get('X-Molecule-Request') != 'settings':
+                return self.reply({'error': 'Unlock the private library to download.'}, 403)
+            key = data.get('id')
+            if type(key) is not int or not 0 < key < 2**63:
+                return self.reply({'error': 'Invalid link ID.'}, 400)
+            with connect() as db:
+                row = db.execute('SELECT url,poster FROM links WHERE private_library=1 AND id=?', (key,)).fetchone()
+            if not row:
+                return self.reply({'error': 'Private link no longer exists.'}, 404)
+            if not download_lock.acquire(blocking=False):
+                return self.reply({'error': 'Another download is in progress.'}, 409)
+            try:
+                return self.reply({'id': save_mp4(row[0], row[1])})
+            except ValueError as error:
+                return self.reply({'error': str(error)}, 400)
+            except (OSError, http.client.HTTPException):
+                return self.reply({'error': 'Could not finish the download. Check the link and available disk space.'}, 502)
+            finally:
+                download_lock.release()
         if self.path == '/api/private/finder':
             if not private_library or self.headers.get('X-Molecule-Request') != 'settings':
                 return self.reply({'error': 'Unlock the private library to use Video Finder.'}, 403)

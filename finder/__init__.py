@@ -49,12 +49,12 @@ def find_videos(mode, value):
             raise ValueError("The search providers returned no results and at least one was unavailable.")
     else:
         rows = site_scraper.scrape_site(value)["results"]
-        if not rows:
+        if not rows and not site_scraper.is_sheeshfans(value):
             try:
                 rows = site_scraper.scrape_with_ytdlp(value)
             except Exception:
                 rows = []
-        if not rows:
+        if not rows and not site_scraper.is_sheeshfans(value):
             try:
                 page = site_scraper.scrape_rendered(value)
             except ImportError:

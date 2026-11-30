@@ -2,7 +2,7 @@
 <html lang="en">
 <head>
 <meta charset="utf-8">
-<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
 <title>Molecule Discovery</title>
 <meta name="description" content="Your personal movie and TV library.">
 <meta name="theme-color" content="#060a1c">
@@ -177,6 +177,8 @@ details form, dialog form { display: grid; gap: .85rem; margin-top: .75rem; max-
 /* ---- the tile grid: six across, taller than wide ---- */
 .tiles { display: grid; grid-template-columns: repeat(var(--cols), minmax(0, 1fr)); gap: clamp(.65rem, 1.5vw, 1.25rem); }
 .tiles li { min-width: 0; }
+.tile-actions { margin-top: .4rem; }
+.tile-actions button { width: 100%; min-height: 44px; padding-inline: .4rem; }
 .tile {
   position: relative; display: block; width: 100%; aspect-ratio: 2 / 3; min-height: 0; padding: 0; overflow: hidden;
   border-radius: var(--radius); border: 1px solid var(--glass-edge); text-align: left; isolation: isolate;
@@ -233,7 +235,9 @@ details form, dialog form { display: grid; gap: .85rem; margin-top: .75rem; max-
   padding: .8rem 0 1.4rem; border-bottom: 1px solid var(--line); margin-bottom: 1.2rem;
 }
 .browse-tools > * { width: 100%; min-width: 0; }
-#auto-sources { margin-top: .75rem; align-self: start; }
+#auto-sources { margin-top: .75rem; grid-column: 1 / -1; }
+#auto-sources details { margin-top: 1rem; }
+#auto-list strong { overflow-wrap: anywhere; }
 #auto-sources summary { font-size: 1.2rem; }
 #auto-list li > div:first-child { flex: 1 1 16rem; }
 #auto-list p { margin: .25rem 0; }
@@ -317,6 +321,24 @@ body.private-library::after {
 .private-library .rail { border-right-color: rgb(246 89 104 / .55); box-shadow: 2px 0 14px -3px rgb(255 59 85 / .5); }
 .private-library #private { border-color: rgb(246 89 104 / .75); box-shadow: 0 0 18px rgb(255 59 85 / .5); }
 
+@media (max-width: 899px), (hover: none) and (pointer: coarse) {
+  body.private-library::after {
+    content: "";
+    inset: 0 0 auto;
+    height: 100%;
+    height: 100dvh;
+    box-shadow: none;
+    background:
+      radial-gradient(ellipse 2.8rem 46% at 0% 46%, rgb(247 49 81 / .29), transparent),
+      radial-gradient(ellipse 2.8rem 46% at 100% 54%, rgb(247 49 81 / .29), transparent);
+    opacity: .78;
+    mask-image: linear-gradient(to bottom, transparent, black calc(env(safe-area-inset-top) + 3rem), black 85%, transparent);
+    animation: private-edge-glow 5s ease-in-out infinite alternate;
+  }
+  .private-library .rail { box-shadow: none; }
+}
+@keyframes private-edge-glow { from { opacity: .56; } to { opacity: .94; } }
+
 /* ---- responsive: six across on wide screens, fewer as the room shrinks ---- */
 @media (max-width: 899px) {
   :root { --cols: 4; --rail: 0px; --dock: calc(5.2rem + env(safe-area-inset-bottom)); }
@@ -329,7 +351,7 @@ body.private-library::after {
   .brand-small { display: flex; }
   nav { flex-direction: row; width: 100%; justify-content: space-around; gap: .15rem; }
   nav button { flex: 1 1 0; flex-direction: column; justify-content: center; gap: .2rem; min-height: 54px; padding: .35rem .15rem; font-size: .7rem; border-radius: 1rem; }
-  .topbar { justify-content: space-between; }
+  .topbar { justify-content: space-between; padding-top: calc(1.3rem + env(safe-area-inset-top)); padding-inline: max(1rem, env(safe-area-inset-left)) max(1rem, env(safe-area-inset-right)); }
   main { padding-bottom: 7.5rem; }
   .categories { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 }
@@ -357,6 +379,18 @@ body.private-library::after {
   button, a.action, input:not([type=checkbox]), select, .tile-title, .tile-chip, .fav-badge { backdrop-filter: none; -webkit-backdrop-filter: none; }
   .tile-title, .tile-chip, .fav-badge { background: rgb(12 16 34 / .82); }
 }
+#swipe-view { width:100vw; height:100dvh; max-width:100vw; max-height:100dvh; padding:env(safe-area-inset-top) 0 env(safe-area-inset-bottom); margin:0; border:0; border-radius:0; background:#080b19; color:white; }
+#swipe-view[open] { display:grid; grid-template-rows:auto minmax(0,1fr) auto; }
+#swipe-view header,#swipe-view footer { display:flex; align-items:center; gap:.8rem; padding:.45rem max(1rem,env(safe-area-inset-left)); }
+#swipe-close { margin-left:auto; }
+#swipe-view footer { justify-content:center; }
+#swipe-list { overflow-y:auto; overscroll-behavior:contain; scroll-snap-type:y mandatory; }
+.swipe-card { height:100%; scroll-snap-align:start; scroll-snap-stop:always; display:grid; grid-template-rows:minmax(0,1fr) auto; }
+.swipe-media { min-height:0; display:grid; place-items:center; overflow:hidden; background:#050610; }
+.swipe-media>* { grid-area:1/1; }
+.swipe-media img,.swipe-media video { width:100%;height:100%;object-fit:contain; }
+.swipe-caption { padding:.5rem 1rem; display:flex; flex-wrap:wrap; align-items:center; justify-content:space-between; gap:.5rem; }
+.swipe-media iframe { width:100%; height:100%; border:0; }
 </style>
 </head>
 <body>
@@ -389,6 +423,7 @@ body.private-library::after {
 <nav aria-label="Molecule views">
 <button type="button" data-view="home" aria-pressed="true"><svg class="ico" aria-hidden="true"><use href="#i-home"/></svg><span>Home</span></button>
 <button type="button" data-view="all" aria-pressed="false"><svg class="ico" aria-hidden="true"><use href="#i-library"/></svg><span>Library</span></button>
+<button type="button" data-view="swipe" aria-haspopup="dialog"><svg class="ico" aria-hidden="true"><use href="#i-play"/></svg><span>Swipe</span></button>
 <button type="button" data-view="explore" aria-pressed="false"><svg class="ico" aria-hidden="true"><use href="#i-explore"/></svg><span>Explore</span></button>
 <button type="button" data-view="search" aria-pressed="false"><svg class="ico" aria-hidden="true"><use href="#i-search"/></svg><span>Search</span></button>
 <button type="button" data-view="settings" aria-pressed="false"><svg class="ico" aria-hidden="true"><use href="#i-settings"/></svg><span>Settings</span></button>
@@ -416,7 +451,7 @@ body.private-library::after {
 <path d="M0 105C190 45 320 205 520 160S750 35 800 62" stroke="url(#au2)" stroke-width="1.8"/></g></svg>
 <div class="welcome-copy"><h1>Welcome to Molecule</h1><p id="welcome-sub">Your media, connected.</p></div></div>
 <ul class="categories" id="home-categories" aria-label="Browse">
-<li><button type="button" class="category" data-go="local-section"><svg class="ico" aria-hidden="true"><use href="#i-play"/></svg><strong>Videos</strong><small id="count-videos"></small></button></li>
+<li><button type="button" class="category" data-go="local-section"><svg class="ico" aria-hidden="true"><use href="#i-play"/></svg><strong>Local Videos</strong><small id="count-videos"></small></button></li>
 <li><button type="button" class="category" data-go="audio-section"><svg class="ico" aria-hidden="true"><use href="#i-music"/></svg><strong>Audio</strong><small id="count-audio"></small></button></li>
 <li><button type="button" class="category" data-go="source-section"><svg class="ico" aria-hidden="true"><use href="#i-tv"/></svg><strong>Streaming</strong><small id="count-streaming"></small></button></li>
 <li><button type="button" class="category" data-go="explore"><svg class="ico" aria-hidden="true"><use href="#i-explore"/></svg><strong>Explore</strong><small id="count-explore"></small></button></li>
@@ -459,28 +494,36 @@ body.private-library::after {
 <section id="explore-view" hidden>
 <div id="waiting-sources" hidden><p role="status">A saved site needs age verification</p><div id="waiting-actions" class="actions"></div></div>
 <div class="browse-heading"><h1>Explore</h1><p id="explore-count" role="status"></p>
-<span class="actions"><button type="button" id="explore-play">Play all</button><button type="button" id="explore-shuffle">Shuffle</button></span></div>
+<span class="actions"><button type="button" id="explore-refresh">Refresh Explore</button><button type="button" id="explore-play">Play all</button><button type="button" id="explore-shuffle">Shuffle</button></span></div>
 <div class="browse-tools"><input id="explore-term" type="search" aria-label="Search video titles" placeholder="Search video titles">
 <select id="explore-site" aria-label="Source"></select><select id="explore-section" aria-label="Section"></select>
 <select id="explore-topic" aria-label="Automatic topic"></select>
-<select id="explore-playback" aria-label="Playback filter"><option value="">All playback types</option><option value="direct">Local or direct video</option><option value="embed">Embedded player</option><option value="link">Provider link</option></select>
+<select id="explore-playback" aria-label="Playback filter"><option value="">All playback types</option><option value="local">Local Videos</option><option value="direct">Local or direct video</option><option value="embed">Embedded player</option><option value="link">Provider link</option></select>
 <select id="explore-sort" aria-label="Sort order"><option value="title">A–Z</option><option value="newest">Newest first</option></select></div>
 <ul class="tiles" id="explore-grid"></ul></section>
 <div id="settings-view" hidden>
 <h1>Settings</h1>
 <div class="settings-grid">
-<section class="settings-card glass" id="finder-card" hidden><h2>Discovery Finder</h2>
+<section class="settings-card glass" id="auto-sources" hidden aria-labelledby="explore-sources-title">
+<h2 id="explore-sources-title">Explore Sources</h2>
+<ul id="explore-source-list" class="service-list" aria-label="Sources in Explore"></ul><h3>Automatic scans</h3><p id="auto-empty">No automatic scans configured.</p>
+<ul id="auto-list" class="service-list"></ul>
+<button id="refresh-sources" type="button">Refresh all sources</button>
+<p id="auto-message" role="status"></p>
+<details><summary>Add a site or search the web</summary>
+<div id="finder-card" hidden>
 <form id="finder-form"><label>Find videos by<select name="mode"><option value="site">Add a site</option><option value="search">Web search</option></select></label>
 <label id="finder-label">Website, feed, YouTube channel or playlist, Internet Archive page, or r/subreddit</label><input id="finder-value" name="value" aria-labelledby="finder-label" required placeholder="https://">
-<button class="primary">Add site and start scanning</button></form><p id="finder-status" role="status"></p></section>
-<details class="settings-card glass" id="auto-sources" hidden><summary>Saved sites and automatic scans</summary>
-<p>Save a site that permits cataloging and playback. Molecule checks it now and hourly while the server runs.</p>
+<button class="primary">Add site and start scanning</button></form><p id="finder-status" role="status"></p>
+</div>
+</details>
+<details><summary>Advanced source setup</summary>
 <form id="auto-form"><label>Site homepage<input name="url" type="url" required placeholder="https://"></label>
 <label>Watch-page path (optional)<input name="prefix" placeholder="/watch/"></label>
 <div><button class="primary">Save site and scan</button></div></form>
 <form id="bulk-sources"><label>Add multiple sites (one address per line)<textarea required id="bulk-urls" rows="4"></textarea></label><button>Add all sites</button></form>
-<button id="refresh-sources" type="button">Refresh all sources</button>
-<p id="auto-message" role="status"></p><ul id="auto-list" class="service-list"></ul></details>
+</details>
+</section>
 <section class="glass settings-card" aria-labelledby="services-title">
 <h2 id="services-title">Streaming services</h2>
 <p>Save shortcuts to the services you use. Sign in on the provider’s site. Account sync is unavailable.</p>
@@ -516,6 +559,11 @@ body.private-library::after {
 <p id="site-check-host"></p><p>Complete the age check on the provider’s site, then return here. Your browser keeps the provider session. Discovery retries the scan signed out.</p>
 <div class="actions"><a id="visit-site" target="_blank" rel="noopener noreferrer">Open site</a>
 <button id="remember-site" disabled>Remember this visit</button><button id="skip-site">Close</button></div></dialog>
+<dialog id="swipe-view" aria-label="Swipe videos">
+<header><strong>Swipe</strong><span id="swipe-count" aria-live="polite"></span><button type="button" id="swipe-close">Close</button></header>
+<div id="swipe-list" tabindex="0" aria-label="Scrollable video feed"></div>
+<footer><button id="swipe-prev" type="button">Previous</button><button id="swipe-next" type="button">Next</button></footer>
+</dialog>
 <dialog id="preview" aria-labelledby="preview-title">
 <div class="dialog-bar"><button type="button" id="close-preview">Close preview</button></div>
 <div class="preview-content" id="preview-content"></div>
@@ -545,7 +593,7 @@ const get = id => document.getElementById(id);
 let pin = '', private_library = false, library, lookupRequest;
 async function api(path, data, key = pin) {
   const headers = {'X-Library-Pin': key};
-  if (['/api/settings/providers', '/api/auto-sources', '/api/private/finder'].includes(path)) headers['X-Molecule-Request'] = 'settings';
+  if (['/api/settings/providers', '/api/auto-sources', '/api/private/finder', '/api/private/download', '/api/private/swipe-stream', '/api/local-video/remove', '/api/explore-source/remove'].includes(path)) headers['X-Molecule-Request'] = 'settings';
   if (data) headers['Content-Type'] = 'application/json';
   let response;
   try {
@@ -755,6 +803,41 @@ function titleHue(title) {
   return 200 + Array.from(title).reduce((hue, character) => (hue * 31 + character.codePointAt(0)) % 110, 52);
 }
 const isAudioFile = item => /\.(mp3|m4a|aac|ogg|oga|opus|wav|flac)$/i.test(item.detail || item.title || '');
+
+const swipeRatios = new Map();
+function swipeKey(item) {
+  return (private_library ? 'private:' : 'public:') + item.kind + ':' + item.id;
+}
+function rememberCoverRatio(item, image) {
+  if (image.naturalHeight && image.naturalWidth) {
+    const key = swipeKey(item);
+    if (!swipeRatios.get(key)?.exact) swipeRatios.set(key, {ratio:image.naturalWidth / image.naturalHeight});
+  }
+}
+function swipeHistory() {
+  try { return JSON.parse(sessionStorage.getItem(private_library ? 'recent-private' : 'recent-public') || '[]'); }
+  catch { return []; }
+}
+function rememberSwipe(item) {
+  const key = swipeKey(item);
+  const history = swipeHistory().filter(id => id !== key);
+  history.push(key);
+  try { sessionStorage.setItem(private_library ? 'recent-private' : 'recent-public', JSON.stringify(history.slice(-150))); }
+  catch {}
+}
+function rankSwipe(items, viewportRatio) {
+  const ordered = items.map(item => {
+    const ratio = swipeRatios.get(swipeKey(item))?.ratio;
+    const fit = ratio ? Math.exp(-Math.abs(Math.log(ratio / viewportRatio))) : .5;
+    const native = item.local_id || item.kind === 'file' || directVideo(item);
+    const weight = (1 + fit) * (native ? 5 : 1);
+    return {item, score:-Math.log(1 - Math.random()) / weight};
+  }).sort((a,b) => a.score - b.score);
+  const recent = new Set(swipeHistory());
+  return [...ordered.filter(x => !recent.has(swipeKey(x.item))),
+          ...ordered.filter(x => recent.has(swipeKey(x.item)))].map(x => x.item);
+
+}
 function coverFor(item) {
   const cover = document.createElement('span');
   cover.className = 'cover';
@@ -768,6 +851,7 @@ function coverFor(item) {
     poster.loading = 'lazy';
     poster.referrerPolicy = 'no-referrer';
     poster.onerror = () => poster.remove();
+    poster.onload = () => rememberCoverRatio(item, poster);
     poster.src = item.poster;
     cover.append(poster);
   }
@@ -793,9 +877,46 @@ function directVideo(item) {
   const url = new URL(item.url);
   return /^https?:$/.test(url.protocol) && /\.(mp4|webm|m4v|mp3|m4a|aac|ogg|oga|opus|wav|flac)$/i.test(url.pathname) ? item.url : null;
 }
+function addDownloadAction(actions, item) {
+  if (!private_library || item?.kind !== 'link' || !Number.isInteger(item.id)) return;
+  if (item.local_id) {
+    actions.prepend(control('Play saved copy', () => play({...item, kind:'file', id:item.local_id})));
+    return;
+  }
+  const url = new URL(item.url);
+  if (url.protocol !== 'https:') return;
+  const button = control('Download', async () => {
+    const session = finderRequest;
+    button.disabled = true;
+    button.textContent = 'Downloading…';
+    try {
+      const {id} = await api('/api/private/download', {id:item.id, private_library:true});
+      if (!private_library || session !== finderRequest) return;
+      if (button.isConnected) await play({...item, kind:'file', id});
+      await refresh();
+    } finally {
+      button.disabled = false;
+      button.textContent = 'Download';
+    }
+  });
+  actions.prepend(button);
+}
+function addRemoveVideoAction(actions, item) {
+  if (item?.kind !== 'file' || isAudioFile(item)) return;
+  actions.append(control('Delete local video', async () => {
+    if (!confirm('Permanently delete this video and its thumbnail from disk? This cannot be undone.')) return;
+    const restricted = private_library;
+    await api('/api/local-video/remove', {id:item.id, private_library:restricted, permanent:true});
+    if (restricted !== private_library) return;
+    get('preview').close();
+    await refresh();
+    toast('Local video permanently deleted.');
+  }));
+}
 function activateTile(item) {
   endHover();
   if (item.kind === 'file') return play(item);
+  if (private_library && item.local_id) return play({...item, kind:'file', id:item.local_id});
   const direct = directVideo(item);
   if (direct) return openPlayer(direct, item.title, item.url, false, item);
   if (item.embed && new URL(item.embed).origin !== location.origin) {
@@ -861,6 +982,11 @@ function tileFor(item) {
   tile.onpointerleave = () => endHover(tile);
   const entry = document.createElement('li');
   entry.append(tile);
+  const actions = document.createElement('div');
+  actions.className = 'tile-actions';
+  addDownloadAction(actions, item);
+  addRemoveVideoAction(actions, item);
+  if (actions.firstElementChild) entry.append(actions);
   return entry;
 }
 function previewTitle(item) {
@@ -905,7 +1031,9 @@ function previewTitle(item) {
     if (item.kind === 'link' && item.url.startsWith('https://')) actions.append(providerMiniPlayer(item.url));
     actions.append(anchor(item.kind === 'online' ? 'Where to watch' : 'Open provider', item.url));
   }
+  addDownloadAction(actions, item);
   actions.firstElementChild.classList.add('primary');
+  addRemoveVideoAction(actions, item);
   if (!private_library && favoriteKey(item)) {
     const star = control('', () => {
       toggleFavorite(item);
@@ -968,7 +1096,9 @@ function showFeature(item) {
   get('hero-preview').hidden = !item;
   get('hero').style.setProperty('--hue', item ? titleHue(item.title) : 252);
 }
+
 function setView(next) {
+  if (next === 'swipe') return openSwipe();
   if (next === 'search') {                      // Search is a shortcut to the Library's search box
     setView('all');
     get('query').focus();
@@ -1145,6 +1275,16 @@ async function nextInQueue() {
   if (item.kind === 'file') await play(item);
   else activateTile(item);
 }
+function configureEmbed(frame, url) {
+  const trusted = (xhamsterPlayer(url) === url || phPlayer(url) === url) ? 'allow-scripts allow-presentation allow-same-origin' : EMBED_HOSTS[new URL(url).hostname];
+  // These players need their own storage and an origin-only referrer to start. The sandbox
+  // still gives them a separate origin, so they cannot reach Molecule's page.
+  frame.setAttribute('sandbox', trusted || 'allow-scripts allow-presentation');
+  frame.allowFullscreen = true;
+  if (trusted) frame.allow = 'autoplay; encrypted-media; picture-in-picture; fullscreen';
+  frame.referrerPolicy = trusted ? 'strict-origin-when-cross-origin' : 'no-referrer';
+  frame.src = url;
+}
 function openPlayer(url, title, source, embedded = false, item = null, subtitles = []) {
   saveResume();
   for (const old of video.querySelectorAll('track')) old.remove();
@@ -1160,6 +1300,7 @@ function openPlayer(url, title, source, embedded = false, item = null, subtitles
   }));
   if (source) actions.prepend(anchor('Open provider', source));
   if (source?.startsWith('https://')) actions.prepend(providerMiniPlayer(source));
+  addDownloadAction(actions, item);
   get('preview').close();
   get('play-note').hidden = true;
   resuming = !embedded && !private_library && item?.kind === 'file' ? item.id : null;
@@ -1195,14 +1336,7 @@ function openPlayer(url, title, source, embedded = false, item = null, subtitles
       get('play-note').textContent = 'If the player stays blank, use Provider mini-player to open the original watch page.';
       get('play-note').hidden = false;
     }
-    const trusted = (hamster === url || ph === url) ? 'allow-scripts allow-presentation allow-same-origin' : EMBED_HOSTS[new URL(url).hostname];
-    // These players need their own storage and an origin-only referrer to start. The sandbox
-    // still gives them a separate origin, so they cannot reach Molecule's page.
-    frame.setAttribute('sandbox', trusted || 'allow-scripts allow-presentation');
-    frame.allowFullscreen = true;
-    if (trusted) frame.allow = 'autoplay; encrypted-media; picture-in-picture; fullscreen';
-    frame.referrerPolicy = trusted ? 'strict-origin-when-cross-origin' : 'no-referrer';
-    frame.src = url;
+    configureEmbed(frame, url);
     get('embed-player').replaceChildren(frame);
     showPlayer();
     return;
@@ -1434,7 +1568,7 @@ finderForm.onsubmit = async event => {
   try {
     const result = await api('/api/private/finder', {...Object.fromEntries(new FormData(finderForm)), private_library:true});
     if (request !== finderRequest) return;
-    if (result.queued) { get('auto-sources').open = true; siteCheck(result.source); }
+    if (result.queued) { siteCheck(result.source); }
     get('finder-status').textContent = result.queued ? 'Site saved. Scanning now and every hour while Molecule runs.' : result.count ? result.count + ' videos added or refreshed. Open Explore to browse.' : 'No videos found.';
     await refresh();
   } catch (error) {
@@ -1567,11 +1701,15 @@ function renderExplore() {
   updateWaitingSources(library?.sources || [], private_library);
   endHover();
   get('auto-sources').hidden = !private_library;
-  get('auto-list').replaceChildren(...(library?.sources || []).map(source => {
+  const sources = library?.sources || [];
+  get('auto-empty').hidden = sources.length > 0;
+  get('refresh-sources').hidden = sources.length === 0;
+  get('auto-list').replaceChildren(...sources.map(source => {
     const row = document.createElement('li');
     const info = document.createElement('div');
     const name = document.createElement('strong');
-    name.textContent = new URL(source.url).hostname;
+    const address = new URL(source.url);
+    name.textContent = address.host + (address.pathname === '/' ? '' : address.pathname) + address.search;
     name.title = source.url;
     const status = document.createElement('p');
     status.textContent = source.status;
@@ -1592,7 +1730,37 @@ function renderExplore() {
   ];
   const site = get('explore-site');
   const section = get('explore-section');
-  setOptions(site, [...new Set(items.map(item => item.source))].sort().map(name => [name, name]), 'All sources');
+  const names = new Set(items.map(item => item.source));
+  const canonicalHost = name => name.toLowerCase().replace(/^www\./, '');
+  const hosts = new Set([...names].map(canonicalHost));
+  for (const source of sources) {
+    const host = new URL(source.url).host;
+    if (!hosts.has(canonicalHost(host))) {
+      names.add(host);
+      hosts.add(canonicalHost(host));
+    }
+  }
+  const sourceNames = [...names].sort();
+  setOptions(site, sourceNames.map(name => [name, name]), 'All sources');
+  get('explore-source-list').replaceChildren(...sourceNames.map(name => {
+    const row = document.createElement('li');
+    const label = document.createElement('strong');
+    label.textContent = name;
+    row.append(label, control('View videos', () => {
+      site.value = name;
+      for (const id of ['explore-term', 'explore-section', 'explore-topic', 'explore-playback']) get(id).value = '';
+      setView('explore');
+    }));
+    if (private_library && name !== 'On this PC') {
+      row.append(control('Remove source', async () => {
+        if (!confirm('Remove ' + name + ' from Explore and stop its automatic scans? Local videos stay on this PC.')) return;
+        await api('/api/explore-source/remove', {source:name, private_library:true});
+        await refresh();
+        toast('Source removed from Explore.');
+      }));
+    }
+    return row;
+  }));
   const visible = items.filter(item => !site.value || item.source === site.value);
   const urls = new Set(visible.map(item => item.url));
   const sections = (library?.sections || []).filter(row => urls.has(row.url));
@@ -1603,7 +1771,7 @@ function renderExplore() {
   const playback = get('explore-playback').value;
   const candidates = uniqueVideos(visible.filter(item => {
     const kind = item.kind === 'file' || directVideo(item) ? 'direct' : item.embed ? 'embed' : 'link';
-    return (!section.value || matches.has(item.url)) && (!playback || playback === kind);
+    return (!section.value || matches.has(item.url)) && (!playback || (playback === 'local' ? item.kind === 'file' : playback === kind));
   }));
   const topics = new Map();
   const words = new Map();
@@ -1679,6 +1847,7 @@ function clearLookup() {
   get('status').textContent = '';
 }
 function switchLibrary(restricted, result) {
+  if (get('swipe-view').open) get('swipe-view').close();
   if (private_library && !restricted && providerWindow && !providerWindow.closed) providerWindow.close();
   gridPages.clear();
   private_library = restricted;
@@ -1694,7 +1863,6 @@ function switchLibrary(restricted, result) {
   get('finder-card').hidden = !restricted;
   get('auto-form').reset();
   get('auto-message').textContent = '';
-  get('auto-sources').open = false;
   get('explore-term').value = '';
   get('explore-topic').value = '';
   get('explore-playback').value = '';
@@ -1731,6 +1899,152 @@ for (const id of ['sort', 'explore-sort']) {
 }
 get('play-all').onclick = () => startQueue(libraryItems, false).catch(showError);
 get('shuffle').onclick = () => startQueue(libraryItems, true).catch(showError);
+get('explore-refresh').onclick = async event => {
+  const button = event.currentTarget;
+  const restricted = private_library;
+  button.disabled = true;
+  button.textContent = 'Refreshing…';
+  try {
+    const rescan = restricted && Boolean(library?.sources?.length);
+    if (rescan) await api('/api/auto-sources', {refresh:true});
+    if (restricted !== private_library) return;
+    await refresh();
+    toast(rescan ? 'Explore refreshed. Source scans requested.' : 'Explore refreshed.');
+  } catch (error) {
+    if (restricted === private_library) showError(error);
+  } finally {
+    button.disabled = false;
+    button.textContent = 'Refresh Explore';
+  }
+};
+const swipeDialog = get('swipe-view'), swipeList = get('swipe-list');
+let swipeQueue = [], swipeIndex = -1, swipeObserver, swipeVideo, swipeFrame;
+const reusableSwipeVideo = document.createElement('video');
+let swipeGeneration = 0;
+function stopSwipeVideo() {
+  ++swipeGeneration;
+  swipeFrame?.remove();
+  swipeFrame = null;
+  if (!swipeVideo) return;
+  swipeVideo.parentElement?.querySelector('button')?.remove();
+  swipeVideo.onerror = null;
+  swipeVideo.onloadedmetadata = null;
+  swipeVideo.onplaying = null;
+  swipeVideo.pause();
+  swipeVideo.removeAttribute('src');
+  swipeVideo.load();
+  swipeVideo.remove();
+  swipeVideo = null;
+}
+function appendSwipeCards() {
+  const start = swipeList.children.length;
+  swipeQueue.slice(start, start + 12).forEach((item, offset) => {
+    const card = document.createElement('article');
+    card.className = 'swipe-card';
+    card.dataset.index = start + offset;
+    const media = document.createElement('div');
+    media.className = 'swipe-media';
+    if (item.poster) {
+      const cover = document.createElement('img');
+      cover.onload = () => rememberCoverRatio(item, cover);
+      cover.src = item.poster;
+      cover.loading = 'lazy';
+      cover.referrerPolicy = 'no-referrer';
+      cover.alt = '';
+      media.append(cover);
+    }
+    const caption = document.createElement('div');
+    caption.className = 'swipe-caption';
+    const title = document.createElement('strong');
+    title.textContent = item.title;
+    caption.append(title);
+    if (item.url) caption.append(anchor('Open provider', item.url));
+    card.append(media, caption);
+    swipeList.append(card);
+    swipeObserver.observe(card);
+  });
+}
+async function activateSwipe(index) {
+  if (!swipeDialog.open || index === swipeIndex) return;
+  stopSwipeVideo();
+  swipeIndex = index;
+  const item = swipeQueue[index];
+  rememberSwipe(item);
+  get('swipe-count').textContent = (index + 1) + ' / ' + swipeQueue.length;
+  get('swipe-prev').disabled = index === 0;
+  get('swipe-next').disabled = index + 1 >= swipeQueue.length;
+  if (index + 2 >= swipeList.children.length) appendSwipeCards();
+  const id = item.kind === 'file' ? item.id : item.local_id;
+  const media = swipeList.children[index].firstElementChild;
+  const generation = swipeGeneration;
+  const active = () => media.isConnected && generation === swipeGeneration && swipeDialog.open;
+  function useEmbed() {
+    if (!active()) return;
+    if (!item.embed) { toast('No playable stream for this video.'); return; }
+    const target = new URL(item.embed, location.href);
+    if (target.protocol !== 'https:' || target.origin === location.origin) return;
+    target.searchParams.set('autoplay','1');
+    target.searchParams.set('muted','1');
+    swipeFrame = document.createElement('iframe');
+    swipeFrame.title = item.title;
+    configureEmbed(swipeFrame, item.embed);
+    swipeFrame.src = target.href;
+    swipeFrame.allow = 'autoplay; fullscreen; picture-in-picture';
+    media.append(swipeFrame);
+  }
+  const url = (id ? item.swipe_url : directVideo(item)) || item.swipe_url;
+  if (!active()) return;
+  if (!url) { useEmbed(); return; }
+  const clip = reusableSwipeVideo;
+  swipeVideo = clip;
+  clip.controls = clip.defaultMuted = clip.muted = clip.playsInline = clip.autoplay = true;
+  for (const attr of ['muted', 'playsinline', 'autoplay']) clip.setAttribute(attr, '');
+  clip.onerror = () => {
+    if (active() && swipeVideo === clip) { clip.remove(); swipeVideo = null; useEmbed(); }
+  };
+  clip.poster = item.poster || '';
+  media.append(clip);
+  clip.onloadedmetadata = () => {
+    if (clip.videoWidth && clip.videoHeight) swipeRatios.set(swipeKey(item), {ratio:clip.videoWidth / clip.videoHeight, exact:true});
+  };
+  clip.src = url;
+  clip.autoplay = true;
+  clip.play().catch(() => {
+    if (active() && clip === swipeVideo && clip.isConnected) {
+      const button = control('Tap to play', async () => { await clip.play(); button.remove(); });
+      media.append(button);
+      clip.onplaying = () => button.remove();
+    }
+  });
+}
+async function openSwipe() {
+  renderExplore();
+  swipeQueue = exploreItems.filter(item => !isAudioFile(item) && (item.swipe_url || directVideo(item) || item.embed));
+  if (!swipeQueue.length) return toast('No in-app players match these Explore filters.');
+  endHover();
+  swipeDialog.showModal();
+  const queue = swipeQueue;
+  const ratio = () => swipeList.clientWidth / Math.max(1, swipeList.clientHeight);
+  swipeQueue = rankSwipe(queue, ratio());
+  swipeIndex = -1;
+  swipeObserver = new IntersectionObserver(entries => {
+    const active = entries.find(entry => entry.isIntersecting && entry.intersectionRatio >= .6);
+    if (active) activateSwipe(Number(active.target.dataset.index)).catch(showError);
+  }, {root:swipeList, threshold:.6});
+  appendSwipeCards();
+  swipeList.scrollTop = 0;
+  activateSwipe(0).catch(showError);
+}
+get('swipe-prev').onclick = () => swipeList.children[swipeIndex - 1]?.scrollIntoView({block:'start'});
+get('swipe-next').onclick = () => swipeList.children[swipeIndex + 1]?.scrollIntoView({block:'start'});
+get('swipe-close').onclick = () => swipeDialog.close();
+swipeDialog.addEventListener('close', () => {
+  swipeObserver?.disconnect();
+  stopSwipeVideo();
+  swipeList.replaceChildren();
+  swipeQueue = [];
+  swipeIndex = -1;
+});
 get('explore-play').onclick = () => startQueue(exploreItems, false).catch(showError);
 get('explore-shuffle').onclick = () => startQueue(exploreItems, true).catch(showError);
 for (const dialog of document.querySelectorAll('dialog:not(#player)')) {
