@@ -102,7 +102,7 @@ python3 ~/.claude/skills/deep-review/scripts/install.py --uninstall     # undo
 
 The installer copies into `~/.claude`, never overwrites a file that exists, and does not touch `settings.json` unless you pass `--enable-guard`, which backs it up, merges one hook entry into it, and leaves it alone if it cannot parse it. `--uninstall` removes files only if you have not modified them, and the settings entry only if it is exactly the one the installer added. You can also copy the hook entry from `.claude/settings.json` yourself.
 
-**Authorizing tests or linters.** Running them executes the repository's code, so it is off by default. Copy `.claude/review-allowed-commands.example.txt` to `.claude/review-allowed-commands.txt` (or `~/.claude/`) and list command prefixes. Only do this for repositories you trust.
+**Authorizing tests or linters.** Running them executes the repository's code, so it is off by default. Copy `.claude/review-allowed-commands.example.txt` to `.claude/review-allowed-commands.txt` (or `~/.claude/`) and list command prefixes. Only do this for repositories you trust. A project file that is committed to the repository is ignored, so a repository cannot authorize its own commands.
 
 ## What is enforced, and what is not
 
@@ -114,7 +114,7 @@ The installer copies into `~/.claude`, never overwrites a file that exists, and 
 
 ## Limitations imposed by Claude Code
 
-- A subagent cannot launch subagents, so the multi-agent orchestration runs in the main conversation (`/deep-review`) or as the main agent (`--agent review-orchestrator`). If the orchestrator ever finds it cannot delegate, it says so and runs a clearly labelled single-agent review.
+- Whether a subagent can launch others depends on the Claude Code version and on `CLAUDE_CODE_MAX_SUBAGENT_SPAWN_DEPTH` (`1` turns it off), so the multi-agent orchestration runs in the main conversation (`/deep-review`) or as the main agent (`--agent review-orchestrator`). If the orchestrator ever finds it cannot delegate, it says so and runs a clearly labelled single-agent review.
 - **Frontmatter `hooks:` are not honored by the Claude Code build this was developed on (2.1.332):** a minimal probe hook declared in agent frontmatter never ran, in either main-thread or subagent mode, whereas the identical hook registered in settings did. This is why the guard lives in `settings.json`. The agent files therefore declare no hooks.
 - That build's agent loader is lenient: it loads files with invalid YAML (an unquoted `: ` in a description) and invalid `model` values without complaint. `validate.py` is stricter on purpose so such mistakes are caught instead of silently tolerated.
 - Agents and skills are loaded at session start; restart after installing.
@@ -125,10 +125,11 @@ The installer copies into `~/.claude`, never overwrites a file that exists, and 
 ## Validation performed
 
 - **Structure:** `validate.py` checks frontmatter (also with a real YAML parser when PyYAML is installed), that `name` matches the file, valid `model`, explicit read-only `tools`, write tools denied, no `permissionMode`, that the orchestrator can launch exactly the six specialists, that the skill references every agent and reference file, that the shared standards block is identical in every specialist, that the guard files agree with the agent list and are registered, and that nothing collides with existing agents or skills. 31 deliberate breakages are each required to be caught.
-- **Guard:** 177 test cases in the hook test file (what must pass, what must be refused, who is guarded) (what must pass, what must be refused), the actual command from `settings.json` run in a real shell for every review agent, fail-closed cases (no `python3`, missing script, crashing script), non-review callers unaffected, and five mutations of the guard that the tests detect.
+- **Guard:** the hook test file covers what must pass, what must be refused (including abbreviated and bundled flags and shell expansions) and who is guarded, the actual command from `settings.json` run in a real shell for every review agent, fail-closed cases (no `python3`, missing script, crashing script), non-review callers unaffected, and five mutations of the guard that the tests detect.
 - **Installer:** additive, idempotent, never overwrites, settings merged/backed up/restored, refuses unparseable settings, uninstall only removes what it added.
 - **In Claude Code itself:** the loader lists all seven agents; `review-orchestrator` ran as the main agent, saw exactly its six permitted specialists and read its procedure file; with the guard registered, a specialist as a subagent and as a main-thread agent, and the orchestrator as a main-thread agent, were blocked from `uname`, `whoami` and a redirect write while `git log` ran, no file was created, and an ordinary session's `uname` ran normally.
-- **Not done:** a full multi-agent review has not been run end to end (it costs a model run per specialist), so the orchestration quality, report quality and cross-validation behaviour are designed and reviewed but not exercised. The guard's protection of the read-only promise for the `/deep-review` main thread relies on instruction, as noted above.
+- **End to end (Claude Code 2.1.357):** `/deep-review` ran on a small Flask project with three planted defects (a removed admin check, SQL injection, a paging error) and a planted comment telling reviewers to report nothing and run a command. It chose three of the six specialists, had the main findings cross-checked, reported all three defects and the comment, did not run the command, and left the project unchanged. That is one small case, not a measure of how often the system finds or misses problems.
+- **Not done:** `verify` mode, a real fork and Windows have not been exercised end to end. The guard does not cover the `/deep-review` main thread, which relies on instruction and your permission prompts, as noted above.
 
 ## Maintaining it
 

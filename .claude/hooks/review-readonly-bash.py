@@ -13,12 +13,15 @@ something (find -exec/-delete, git --output, rg --pre, sort -o, ...).
 
 Running tests, builds or linters executes repository code, so it is never allowed by default. To
 authorize a command, add it (one prefix per line) to `.claude/review-allowed-commands.txt` in the
-project or `~/.claude/review-allowed-commands.txt`; `#` starts a comment. Example line:
+project or `~/.claude/review-allowed-commands.txt`; `#` starts a comment. A project file that is committed to the
+repository is ignored, so a repository under review cannot authorize its own commands. Example line:
     python -m pytest
 """
 import json
 import os
+import re
 import shlex
+import subprocess
 import sys
 from pathlib import Path
 
@@ -33,7 +36,8 @@ GIT_READ = {
     'describe', 'shortlog', 'cat-file', 'grep', 'diff-tree', 'name-rev', 'for-each-ref', 'count-objects',
     'show-ref', 'check-ignore', 'whatchanged', 'range-diff', 'cherry',
 }
-# Flags that turn an allowed command into a writer or an executor. Matched as exact or `flag=value`.
+# Flags that turn an allowed command into a writer or an executor. Matched as exact or `flag=value`; long flags also
+# match any abbreviation (`--outp`), because GNU tools and git accept those.
 DENY_FLAGS = {
     'find': {'-exec', '-execdir', '-ok', '-okdir', '-delete', '-fprint', '-fprint0', '-fprintf', '-fls'},
     'rg': {'--pre', '--pre-glob', '--hostname-bin'},
@@ -41,8 +45,11 @@ DENY_FLAGS = {
     'tree': {'-o'},
     'tail': {'-f', '-F', '--follow'},
     'date': {'-s', '--set'},
-    'git': {'--output', '--ext-diff', '-O', '--open-files-in-pager', '--exec', '--upload-pack'},
+    'file': {'-C', '--compile'},
+    'git': {'--output', '--ext-diff', '-O', '--open-files-in-pager', '--exec', '--upload-pack', '--textconv', '--filters'},
 }
+# The same flags bundled with others or with their value attached: `sort -uo out`, `git grep -nOvi x`.
+DENY_BUNDLES = {'sort': 'o', 'tree': 'o', 'file': 'C', 'tail': 'fF', 'date': 's', 'git grep': 'O'}
 GIT_BRANCH_OK = {'--list', '-l', '-a', '--all', '-r', '--remotes', '-v', '-vv', '--verbose', '--show-current',
                  '--contains', '--merged', '--no-merged', '--sort', '--format'}
 GIT_TAG_OK = {'-l', '--list', '-n', '--sort', '--format', '--contains', '--points-at', '--merged', '--no-merged'}
@@ -81,17 +88,26 @@ def split_segments(command):
             quote = None if c == "'" else quote
             i += 1
             continue
+        if command.startswith('\\\n', i):
+            raise Denied('line continuations are not allowed')
         if c == '\\' and i + 1 < n:
             current.append(command[i:i + 2])
             i += 2
             continue
         if c == '`' or command.startswith(('$(', '<(', '>('), i):
             raise Denied('command substitution is not allowed')
+        if c == '$' and i + 1 < n and (command[i + 1].isalnum() or command[i + 1] in '_{@*#?!$-' or (not quote and command[i + 1] in '\'"')):
+            raise Denied('shell variables are not allowed, because they can expand to an option; use single quotes for a literal $')
         if quote == '"':
             current.append(c)
             quote = None if c == '"' else quote
             i += 1
             continue
+        # Expansions that could turn into an option: {-delete,} or a file named --output=x
+        if c == '{' and not (i and command[i - 1] == '@'):
+            raise Denied('brace expansion is not allowed; quote it')
+        if c in '*?[' and (i == 0 or command[i - 1].isspace()):
+            raise Denied('a pattern at the start of a word is not allowed; quote it or start it with ./')
         if c in ('"', "'"):
             quote = c
             current.append(c)
@@ -119,10 +135,16 @@ def split_segments(command):
     return [s.strip() for s in segments if s.strip()]
 
 
-def flag_hit(args, banned):
+def flag_hit(args, banned, bundled=''):
     for arg in args:
+        if arg == '--':
+            break
         base = arg.split('=', 1)[0]
         if base in banned or (len(base) > 2 and base.startswith('-O') and '-O' in banned):
+            return base
+        if len(base) > 2 and base.startswith('--') and any(flag.startswith(base) for flag in banned):
+            return base
+        if bundled and re.match(rf'-[^-]*[{bundled}]', arg):
             return base
     return None
 
@@ -136,7 +158,7 @@ def check_git(args):
     if not rest:
         raise Denied('git with no subcommand')
     sub, tail = rest[0], rest[1:]
-    bad = flag_hit(tail, DENY_FLAGS['git'])
+    bad = flag_hit(tail, DENY_FLAGS['git'], DENY_BUNDLES.get(f'git {sub}', ''))
     if bad:
         raise Denied(f'git {sub} {bad} can write or run programs')
     if sub in GIT_READ:
@@ -175,9 +197,22 @@ def check_segment(segment, authorized):
         raise Denied(f'{argv[0]!r} is not on the read-only allowlist')
     if name == 'git':
         return check_git(argv[1:])
-    bad = flag_hit(argv[1:], DENY_FLAGS.get(name, set()))
+    bad = flag_hit(argv[1:], DENY_FLAGS.get(name, set()), DENY_BUNDLES.get(name, ''))
     if bad:
         raise Denied(f'{name} {bad} can write or run programs')
+    if name == 'date' and any(not a.startswith(('+', '-')) for a in argv[1:]):
+        raise Denied('date with a value can set the clock')
+
+
+def is_committed(path):
+    """True unless git clearly says the file is not tracked (or this is not a repository)."""
+    try:
+        done = subprocess.run(['git', 'ls-files', '--error-unmatch', '--', path.name], cwd=path.parent, capture_output=True, timeout=10)
+    except FileNotFoundError:
+        return False
+    except (OSError, subprocess.SubprocessError):
+        return True
+    return done.returncode == 0
 
 
 def load_authorized(project_dir):
@@ -185,6 +220,8 @@ def load_authorized(project_dir):
     found = []
     for base in (Path(project_dir) / '.claude', Path.home() / '.claude'):
         path = base / 'review-allowed-commands.txt'
+        if base != Path.home() / '.claude' and path.is_file() and is_committed(path):
+            continue                                # supplied by the repository, not by the user
         try:
             lines = path.read_text(encoding='utf-8').splitlines()
         except OSError:

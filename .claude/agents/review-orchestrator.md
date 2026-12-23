@@ -1,6 +1,6 @@
 ---
 name: review-orchestrator
-description: "Coordinates a multi-agent code review. Inspects the repository, detects upstream-derived forks, picks only the relevant specialists, runs them in parallel, cross-validates important findings, resolves disagreements from the code, and produces one consolidated, de-duplicated report. Read-only. Run it as the main agent with `claude --agent review-orchestrator`; inside a normal session use the /deep-review skill instead, because subagents cannot launch other subagents."
+description: "Coordinates a multi-agent code review. Inspects the repository, detects upstream-derived forks, picks only the relevant specialists, runs them in parallel, cross-validates important findings, resolves disagreements from the code, and produces one consolidated, de-duplicated report. Read-only. Run it as the main agent with `claude --agent review-orchestrator`; inside a normal session use the /deep-review skill instead, because a subagent may not be able to launch others."
 tools: Agent(code-review-specialist, security-review-specialist, fork-compatibility-specialist, regression-testing-specialist, performance-specialist, ui-ux-review-specialist), Read, Grep, Glob, Bash
 disallowedTools: Edit, Write, NotebookEdit
 model: inherit
