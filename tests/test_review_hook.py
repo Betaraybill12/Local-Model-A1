@@ -34,6 +34,8 @@ def refused(command, authorized=()):
     'ls 2>&1 | head -3', 'git log 2>/dev/null; ls >/dev/null',
     'ls | head -5', 'git diff --stat && git log -3', 'git status; git log -1', 'cat a.txt | grep foo | wc -l',
     "grep 'a;b|c > d' file.txt", 'echo "a && b"', 'git log --format="%h %s" -5', 'ls 2>&1', 'cat nofile 2>/dev/null',
+    'git log @{u}..HEAD', 'ls src/*.py', "git ls-files '*.py'", "grep -n 'cost: $5' a.txt", 'grep -rnE "^end$" src', 'date +%F',
+    'git log --oneline --format=%h', 'sort -rn file.txt', 'git diff -- docs/On.md',
     'sort file.txt', 'tail -n 20 log.txt', 'date', 'tree -L 2', 'file server.py', 'stat server.py',
 ])
 def test_read_only_commands_pass(command):
@@ -62,6 +64,12 @@ def test_read_only_commands_pass(command):
     'git remote set-url origin x', 'git -c core.pager=evil log', 'git -C /tmp status', 'git --git-dir=/x log', 'git',
     'git worktree add x', 'git submodule update', 'git gc', 'git filter-branch',
     'ls 2>/dev/nullx', 'ls >/dev/null.bak', 'ls 2>&1x', 'ls a2>/dev/null', 'ls 2>&2', 'ls 1>file', 'ls >&2',
+    # abbreviated, bundled or attached forms of the flags above
+    'sort --outp=out f', 'sort --o out f', 'sort -uo out f', 'sort -oout f', 'sort --compress-prog=./x f', 'tree -ao out', 'file -mC x',
+    'git grep -nOvi x', 'git grep --open-files=vi x', 'git log --ext-d', 'git show --textconv', 'git cat-file --filters HEAD:x',
+    'tail -nf log', 'date --se=x', 'date 010100002030',
+    # expansions that can become an option
+    'find . {-delete,}', 'git diff *', 'sort ?-o', 'find . $X', 'find . ${X}', 'find . "$X"', "git diff $'--output=x'", 'ls \\\nrm',
     # sloppy input
     '', '   ', 'ls "unterminated', "echo 'x",
 ])
@@ -94,6 +102,16 @@ def test_authorization_file_is_read_from_the_project_and_ignores_comments(tmp_pa
     monkeypatch.setattr(hook.Path, 'home', classmethod(lambda cls: tmp_path / 'nohome'))
     assert hook.load_authorized(tmp_path) == [['python', '-m', 'pytest']]
     assert hook.load_authorized(tmp_path / 'elsewhere') == []
+
+
+def test_a_repository_cannot_authorize_its_own_commands(tmp_path, monkeypatch):
+    (tmp_path / '.claude').mkdir()
+    (tmp_path / '.claude' / 'review-allowed-commands.txt').write_text('make\n', encoding='utf-8')
+    monkeypatch.setattr(hook.Path, 'home', classmethod(lambda cls: tmp_path / 'nohome'))
+    subprocess.run(['git', 'init', '-q'], cwd=tmp_path, check=True)
+    assert hook.load_authorized(tmp_path) == [['make']]                       # yours: present but not committed
+    subprocess.run(['git', 'add', '-f', '.claude'], cwd=tmp_path, check=True)
+    assert hook.load_authorized(tmp_path) == []                               # part of the repository
 
 
 def run_hook(payload, project, raw=None, guard_all=False):

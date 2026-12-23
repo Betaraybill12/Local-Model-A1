@@ -53,7 +53,7 @@ Step numbers start at 0 so that the preflight is not mistaken for part of the re
 
 ## If you cannot delegate
 
-If the Agent tool is not available (a subagent cannot launch subagents), say so at the top of the report and run a *single-agent review* instead: find the needed specialist definitions with Glob (`**/.claude/agents/*-specialist.md`, also under `~/.claude/agents/`), read them, and apply each one's checklist in turn yourself, still using the same finding format. Label the report "single-agent review: no delegation, no independent validation". Do not present it as a multi-agent review.
+If the Agent tool is not available (some Claude Code versions and settings stop a subagent from launching others), say so at the top of the report and run a *single-agent review* instead: find the needed specialist definitions with Glob (`**/.claude/agents/*-specialist.md`, also under `~/.claude/agents/`), read them, and apply each one's checklist in turn yourself, still using the same finding format. Label the report "single-agent review: no delegation, no independent validation". Do not present it as a multi-agent review.
 
 ## Efficiency and honesty rules
 
